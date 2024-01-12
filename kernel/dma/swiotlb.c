@@ -506,6 +506,7 @@ void __init swiotlb_init_remap(bool addressing_limit, unsigned int flags,
 		return;
 
 	io_tlb_default_mem.force_bounce = swiotlb_force_bounce;
+	io_tlb_default_mem.for_alloc = (flags & SWIOTLB_ALLOC);
 
 	io_tlb_default_mem.for_alloc = io_tlb_alloc;
 #ifdef CONFIG_SWIOTLB_DYNAMIC
@@ -2025,6 +2026,7 @@ void swiotlb_free_from_pool(struct device *dev,
 {
 	swiotlb_release_slots(dev, tlb_addr, pool);
 }
+
 #ifdef CONFIG_DMA_RESTRICTED_POOL
 
 static int rmem_swiotlb_device_init(struct reserved_mem *rmem,

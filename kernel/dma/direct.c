@@ -86,6 +86,9 @@ static int dma_set_decrypted(struct device *dev, void *vaddr, size_t size)
 {
 	int ret;
 
+	if (is_swiotlb_for_alloc(dev))
+		return 0;
+
 	ret = cc_make_shared(vaddr, size);
 	if (ret)
 		pr_warn_ratelimited("leaking DMA memory that can't be decrypted\n");
@@ -95,6 +98,9 @@ static int dma_set_decrypted(struct device *dev, void *vaddr, size_t size)
 static int dma_set_encrypted(struct device *dev, void *vaddr, size_t size)
 {
 	int ret;
+
+	if (is_swiotlb_for_alloc(dev))
+		return 0;
 
 	ret = cc_make_private(vaddr, size);
 	if (ret)
