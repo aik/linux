@@ -1151,7 +1151,7 @@ const struct attribute_group *pcibus_groups[] = {
  * Use the regular PCI mapping routines to map a PCI resource into userspace.
  */
 static int pci_mmap_resource(struct kobject *kobj, const struct bin_attribute *attr,
-			     struct vm_area_struct *vma, int write_combine)
+			     struct vm_area_struct *vma, int write_combine, int enc)
 {
 	struct pci_dev *pdev = to_pci_dev(kobj_to_dev(kobj));
 	int bar = (unsigned long)attr->private;
@@ -1175,21 +1175,35 @@ static int pci_mmap_resource(struct kobject *kobj, const struct bin_attribute *a
 
 	mmap_type = pci_resource_is_mem(pdev, bar) ? pci_mmap_mem : pci_mmap_io;
 
-	return pci_mmap_resource_range(pdev, bar, vma, mmap_type, write_combine);
+	return pci_mmap_resource_range(pdev, bar, vma, mmap_type, write_combine, enc);
 }
 
 static int pci_mmap_resource_uc(struct file *filp, struct kobject *kobj,
 				const struct bin_attribute *attr,
 				struct vm_area_struct *vma)
 {
-	return pci_mmap_resource(kobj, attr, vma, 0);
+	return pci_mmap_resource(kobj, attr, vma, 0, 0);
 }
 
 static int pci_mmap_resource_wc(struct file *filp, struct kobject *kobj,
 				const struct bin_attribute *attr,
 				struct vm_area_struct *vma)
 {
-	return pci_mmap_resource(kobj, attr, vma, 1);
+	return pci_mmap_resource(kobj, attr, vma, 1, 0);
+}
+
+static int pci_mmap_resource_enc(struct file *filp, struct kobject *kobj,
+				 const struct bin_attribute *attr,
+				 struct vm_area_struct *vma)
+{
+	return pci_mmap_resource(kobj, attr, vma, 0, 1);
+}
+
+static int pci_mmap_resource_wc_enc(struct file *filp, struct kobject *kobj,
+				    const struct bin_attribute *attr,
+				    struct vm_area_struct *vma)
+{
+	return pci_mmap_resource(kobj, attr, vma, 1, 1);
 }
 
 static ssize_t pci_resource_io(struct file *filp, struct kobject *kobj,
@@ -1323,6 +1337,24 @@ static const struct bin_attribute pci_dev_resource##_bar##_wc_attr = {	      \
 	.mmap = pci_mmap_resource_wc,					      \
 }
 
+#define pci_dev_resource_enc_attr(_bar)					      \
+static const struct bin_attribute dev_resource##_bar##_enc_attr = {	      \
+	.attr = { .name = "resource" __stringify(_bar) "_enc", .mode = 0600 },\
+	.private = (void *)(unsigned long)(_bar),			      \
+	.f_mapping = iomem_get_mapping,					      \
+	.llseek = pci_llseek_resource,					      \
+	.mmap = pci_mmap_resource_enc,					      \
+}
+
+#define pci_dev_resource_wc_enc_attr(_bar)				      \
+static const struct bin_attribute dev_resource##_bar##_wc_enc_attr = {	      \
+	.attr = { .name = "resource" __stringify(_bar) "_wc_enc", .mode = 0600 }, \
+	.private = (void *)(unsigned long)(_bar),			      \
+	.f_mapping = iomem_get_mapping,					      \
+	.llseek = pci_llseek_resource,					      \
+	.mmap = pci_mmap_resource_wc_enc,				      \
+}
+
 static inline umode_t
 __pci_resource_attr_is_visible(struct kobject *kobj,
 			       const struct bin_attribute *a,
@@ -1370,6 +1402,22 @@ static umode_t pci_dev_resource_wc_is_visible(struct kobject *kobj,
 					      IORESOURCE_MEM | IORESOURCE_PREFETCH);
 }
 
+static umode_t pci_dev_resource_enc_is_visible(struct kobject *kobj,
+					       const struct bin_attribute *a,
+					       int n)
+{
+	return __pci_resource_attr_is_visible(kobj, a, n, false,
+					      IORESOURCE_MEM);
+}
+
+static umode_t pci_dev_resource_wc_enc_is_visible(struct kobject *kobj,
+						  const struct bin_attribute *a,
+						  int n)
+{
+	return __pci_resource_attr_is_visible(kobj, a, n, true,
+					      IORESOURCE_MEM | IORESOURCE_PREFETCH);
+}
+
 static size_t pci_dev_resource_bin_size(struct kobject *kobj,
 					const struct bin_attribute *a,
 					int n)
@@ -1399,6 +1447,20 @@ pci_dev_resource_wc_attr(2);
 pci_dev_resource_wc_attr(3);
 pci_dev_resource_wc_attr(4);
 pci_dev_resource_wc_attr(5);
+
+pci_dev_resource_enc_attr(0);
+pci_dev_resource_enc_attr(1);
+pci_dev_resource_enc_attr(2);
+pci_dev_resource_enc_attr(3);
+pci_dev_resource_enc_attr(4);
+pci_dev_resource_enc_attr(5);
+
+pci_dev_resource_wc_enc_attr(0);
+pci_dev_resource_wc_enc_attr(1);
+pci_dev_resource_wc_enc_attr(2);
+pci_dev_resource_wc_enc_attr(3);
+pci_dev_resource_wc_enc_attr(4);
+pci_dev_resource_wc_enc_attr(5);
 
 static const struct bin_attribute *const pci_dev_resource_io_attrs[] = {
 	&pci_dev_resource0_io_attr,
@@ -1430,6 +1492,26 @@ static const struct bin_attribute *const pci_dev_resource_wc_attrs[] = {
 	NULL,
 };
 
+static const struct bin_attribute *const pci_dev_resource_enc_attrs[] = {
+	&dev_resource0_enc_attr,
+	&dev_resource1_enc_attr,
+	&dev_resource2_enc_attr,
+	&dev_resource3_enc_attr,
+	&dev_resource4_enc_attr,
+	&dev_resource5_enc_attr,
+	NULL,
+};
+
+static const struct bin_attribute *const pci_dev_resource_wc_enc_attrs[] = {
+	&dev_resource0_wc_enc_attr,
+	&dev_resource1_wc_enc_attr,
+	&dev_resource2_wc_enc_attr,
+	&dev_resource3_wc_enc_attr,
+	&dev_resource4_wc_enc_attr,
+	&dev_resource5_wc_enc_attr,
+	NULL,
+};
+
 static const struct attribute_group pci_dev_resource_io_attr_group = {
 	.bin_attrs = pci_dev_resource_io_attrs,
 	.is_bin_visible = pci_dev_resource_io_is_visible,
@@ -1448,10 +1530,24 @@ static const struct attribute_group pci_dev_resource_wc_attr_group = {
 	.bin_size = pci_dev_resource_bin_size,
 };
 
+static const struct attribute_group pci_dev_resource_enc_attr_group = {
+	.bin_attrs = pci_dev_resource_enc_attrs,
+	.is_bin_visible = pci_dev_resource_enc_is_visible,
+	.bin_size = pci_dev_resource_bin_size,
+};
+
+static const struct attribute_group pci_dev_resource_wc_enc_attr_group = {
+	.bin_attrs = pci_dev_resource_wc_enc_attrs,
+	.is_bin_visible = pci_dev_resource_wc_enc_is_visible,
+	.bin_size = pci_dev_resource_bin_size,
+};
+
 static const struct attribute_group *pci_dev_resource_attr_groups[] = {
 	&pci_dev_resource_io_attr_group,
 	&pci_dev_resource_uc_attr_group,
 	&pci_dev_resource_wc_attr_group,
+	&pci_dev_resource_enc_attr_group,
+	&pci_dev_resource_wc_enc_attr_group,
 	NULL,
 };
 #else
@@ -1901,6 +1997,8 @@ const struct attribute_group *pci_dev_groups[] = {
 	&pci_dev_resource_io_attr_group,
 	&pci_dev_resource_uc_attr_group,
 	&pci_dev_resource_wc_attr_group,
+	&pci_dev_resource_enc_attr_group,
+	&pci_dev_resource_wc_enc_attr_group,
 	&pci_dev_resource_resize_attr_group,
 #endif
 	&pci_dev_config_attr_group,
