@@ -3075,8 +3075,17 @@ static void __sev_firmware_shutdown(struct sev_device *sev, bool panic)
 	__sev_snp_shutdown_locked(&error, panic);
 }
 
+/*
+ * 2P systems have 2xPSP instances so sev_firmware_shutdown() gets called
+ * twice and may attempt to call __sev_firmware_shutdown() before
+ * sev_tsm_uninit() returned.
+ */
+static DEFINE_MUTEX(sev_firmware_shutdown_mutex);
+
 static void sev_firmware_shutdown(struct sev_device *sev)
 {
+	mutex_lock(&sev_firmware_shutdown_mutex);
+
 	/*
 	 * Remove the sysfs interface before taking the sev_cmd_mutex.
 	 * sysfs_remove_group() waits for in-flight _show()/_store() handlers
@@ -3091,6 +3100,8 @@ static void sev_firmware_shutdown(struct sev_device *sev)
 	__sev_firmware_shutdown(sev, false);
 
 	mutex_unlock(&sev_cmd_mutex);
+
+	mutex_unlock(&sev_firmware_shutdown_mutex);
 }
 
 void sev_platform_shutdown(void)
