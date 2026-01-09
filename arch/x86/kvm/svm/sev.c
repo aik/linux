@@ -40,7 +40,8 @@
 #define GHCB_VERSION_MAX	2ULL
 #define GHCB_VERSION_MIN	1ULL
 
-#define GHCB_HV_FT_SUPPORTED	(GHCB_HV_FT_SNP | GHCB_HV_FT_SNP_AP_CREATION)
+#define GHCB_HV_FT_SUPPORTED	(GHCB_HV_FT_SNP | GHCB_HV_FT_SNP_AP_CREATION |	\
+				GHCB_HV_FT_SNP_SEV_TIO)
 
 /*
  * The GHCB spec essentially states that all non-zero error codes other than
@@ -4395,6 +4396,148 @@ request_invalid:
 	return 1; /* resume guest */
 }
 
+static int snp_complete_sev_tio_bind(struct kvm_vcpu *vcpu)
+{
+	struct vcpu_svm *svm = to_svm(vcpu);
+
+	ghcb_set_sw_exit_info_2(svm->sev_es.ghcb,
+				SNP_GUEST_ERR(0, vcpu->run->vmgexit.tio_op.fw_err));
+	vcpu->arch.regs[VCPU_REGS_RCX] = vcpu->run->vmgexit.tio_op.fw_tdi_id;
+
+	return 1; /* Resume guest */
+}
+
+static int snp_sev_tio_op(struct kvm_vcpu *vcpu, u64 exit_info_1, u64 exit_info_2)
+{
+	u32 op;
+
+	vcpu->run->exit_reason = KVM_EXIT_VMGEXIT;
+	vcpu->run->vmgexit.type = KVM_USER_VMGEXIT_TIO_OP;
+
+#define SVM_VMGEXIT_SEV_TIO_OP_BIND	0
+#define SVM_VMGEXIT_SEV_TIO_OP_UNBIND	1
+#define SVM_VMGEXIT_SEV_TIO_OP_RUN	2
+#define SVM_VMGEXIT_SEV_TIO_OP_STOP	3
+	switch (SVM_VMGEXIT_SEV_TIO_OP_ACTION(exit_info_1)) {
+	case SVM_VMGEXIT_SEV_TIO_OP_BIND:
+		op = KVM_USER_SVM_VMGEXIT_SEV_TIO_OP_BIND;
+		break;
+	case SVM_VMGEXIT_SEV_TIO_OP_UNBIND:
+		op = KVM_USER_SVM_VMGEXIT_SEV_TIO_OP_UNBIND;
+		break;
+	case SVM_VMGEXIT_SEV_TIO_OP_RUN:
+		op = KVM_USER_SVM_VMGEXIT_SEV_TIO_OP_RUN;
+		break;
+	case SVM_VMGEXIT_SEV_TIO_OP_STOP:
+		op = KVM_USER_SVM_VMGEXIT_SEV_TIO_OP_STOP;
+		break;
+	default:
+		return 1;
+	}
+	vcpu->run->vmgexit.tio_op.op = op;
+	vcpu->run->vmgexit.tio_op.guest_rid = SVM_VMGEXIT_SEV_TIO_OP_GUEST_ID(exit_info_1);
+	/* Clear outs: kvm_run.vmgexit overlaps prior exits; leftover can be
+	 * VMGEXIT_PSC_ERROR_GENERIC (0x1000000000) and become guest tdi_id. */
+	vcpu->run->vmgexit.tio_op.fw_err = 0;
+	vcpu->run->vmgexit.tio_op.fw_tdi_id = 0;
+	vcpu->arch.complete_userspace_io = snp_complete_sev_tio_bind;
+
+	return 0; /* Exit KVM */
+}
+
+static int snp_complete_sev_tio_guest_request(struct kvm_vcpu *vcpu)
+{
+	struct vcpu_svm *svm = to_svm(vcpu);
+	struct vmcb_control_area *control = &svm->vmcb->control;
+	gpa_t req_gpa = control->exit_info_1;
+	struct kvm *kvm = vcpu->kvm;
+	u8 msg_type = 0;
+	int ret;
+
+	ret = kvm_read_guest(kvm, req_gpa + offsetof(struct snp_guest_msg_hdr, msg_type),
+			     &msg_type, 1);
+	if (ret) {
+		ghcb_set_sw_exit_info_2(svm->sev_es.ghcb,
+					SNP_GUEST_ERR(SNP_GUEST_VMM_ERR_INVAL, 0));
+		return 1;
+	}
+
+	if (msg_type == TIO_MSG_TDI_INFO_REQ) {
+		vcpu->arch.regs[VCPU_REGS_RDX] = vcpu->run->vmgexit.tio_req.tdi_status;
+	}
+
+	ghcb_set_sw_exit_info_2(svm->sev_es.ghcb,
+				SNP_GUEST_ERR(0, vcpu->run->vmgexit.tio_req.fw_err));
+
+	return 1; /* Resume guest */
+}
+
+static int snp_sev_tio_guest_request(struct kvm_vcpu *vcpu, gpa_t req_gpa, gpa_t resp_gpa)
+{
+	struct vcpu_svm *svm = to_svm(vcpu);
+	struct kvm *kvm = vcpu->kvm;
+	struct kvm_sev_info *sev;
+	u8 msg_type;
+	int ret;
+
+	if (!sev_snp_guest(kvm))
+		return SEV_RET_INVALID_GUEST;
+
+	sev = &to_kvm_svm(kvm)->sev_info;
+
+	ret = kvm_read_guest(kvm, req_gpa + offsetof(struct snp_guest_msg_hdr, msg_type),
+			     &msg_type, 1);
+	if (ret) {
+		ghcb_set_sw_exit_info_2(svm->sev_es.ghcb,
+					SNP_GUEST_ERR(SNP_GUEST_VMM_ERR_INVAL, 0));
+		return 1;
+	}
+
+	vcpu->run->exit_reason = KVM_EXIT_VMGEXIT;
+	vcpu->run->vmgexit.type = KVM_USER_VMGEXIT_TIO_REQ;
+	vcpu->run->vmgexit.tio_req.guest_rid = vcpu->arch.regs[VCPU_REGS_RCX];
+	vcpu->run->vmgexit.tio_req.flags = 0;
+	if (msg_type == TIO_MSG_TDI_INFO_REQ) {
+		u64 param = vcpu->arch.regs[VCPU_REGS_RDX];
+
+		if (param & SVM_VMGEXIT_SEV_TIO_GR_INFO_STATE)
+			vcpu->run->vmgexit.tio_req.flags |= KVM_USER_VMGEXIT_TIO_REQ_FLAG_PARAM_STATE;
+		if (param & SVM_VMGEXIT_SEV_TIO_GR_INFO_CERTS)
+			vcpu->run->vmgexit.tio_req.flags |= KVM_USER_VMGEXIT_TIO_REQ_FLAG_PARAM_CERTS;
+		if (param & SVM_VMGEXIT_SEV_TIO_GR_INFO_MEAS)
+			vcpu->run->vmgexit.tio_req.flags |= KVM_USER_VMGEXIT_TIO_REQ_FLAG_PARAM_MEAS;
+		if (param & SVM_VMGEXIT_SEV_TIO_GR_INFO_REPORT)
+			vcpu->run->vmgexit.tio_req.flags |= KVM_USER_VMGEXIT_TIO_REQ_FLAG_PARAM_REPORT;
+	} else if (msg_type == TIO_MSG_MMIO_VALIDATE_REQ) {
+		/*
+		 * TODO: secure MMIO needs the RMP entries of the MMIO range to be set up
+		 * (and guest_memfd/VFIO MMIO backing) before the PSP validates them. That
+		 * is not implemented yet, pass the request on and let the PSP decide.
+		 */
+		if (SVM_VMGEXIT_SEV_TIO_GR_MMIO_PRIVATE(vcpu->arch.regs[VCPU_REGS_RDX]))
+			vcpu->run->vmgexit.tio_req.flags |= KVM_USER_VMGEXIT_TIO_REQ_FLAG_MMIO_VALIDATE;
+
+		vcpu->run->vmgexit.tio_req.gpa = vcpu->arch.regs[VCPU_REGS_RDX];
+	} else if (msg_type == TIO_MSG_MMIO_CONFIG_REQ) {
+		vcpu->run->vmgexit.tio_req.flags |= KVM_USER_VMGEXIT_TIO_REQ_FLAG_MMIO_CONFIG;
+		vcpu->run->vmgexit.tio_req.gpa = vcpu->arch.regs[VCPU_REGS_RDX];
+	} else if (msg_type == TIO_MSG_SDTE_WRITE_REQ) {
+		u64 flags = vcpu->arch.regs[VCPU_REGS_RDX];
+
+		vcpu->run->vmgexit.tio_req.gpa = flags & SVM_VMGEXIT_SEV_TIO_GR_SDTE_VTOM;
+		if (flags & SVM_VMGEXIT_SEV_TIO_GR_SDTE_VALIDATE)
+			vcpu->run->vmgexit.tio_req.flags |= KVM_USER_VMGEXIT_TIO_REQ_FLAG_SDTE_VALIDATE;
+	}
+
+	vcpu->run->vmgexit.tio_req.data_gpa = vcpu->arch.regs[VCPU_REGS_RAX];
+	vcpu->run->vmgexit.tio_req.data_npages = vcpu->arch.regs[VCPU_REGS_RBX];
+	vcpu->run->vmgexit.tio_req.req_spa = req_gpa;
+	vcpu->run->vmgexit.tio_req.rsp_spa = resp_gpa;
+	vcpu->arch.complete_userspace_io = snp_complete_sev_tio_guest_request;
+
+	return 0; /* Exit KVM */
+}
+
 static int sev_handle_vmgexit_msr_protocol(struct vcpu_svm *svm)
 {
 	struct vmcb_control_area *control = &svm->vmcb->control;
@@ -4545,6 +4688,8 @@ static bool is_snp_only_vmgexit(u64 exit_code)
 	case SVM_VMGEXIT_AP_CREATION:
 	case SVM_VMGEXIT_GUEST_REQUEST:
 	case SVM_VMGEXIT_EXT_GUEST_REQUEST:
+	case SVM_VMGEXIT_SEV_TIO_GR:
+	case SVM_VMGEXIT_SEV_TIO_OP:
 	case SVM_VMGEXIT_PSC:
 		return true;
 	default:
@@ -4729,6 +4874,18 @@ int sev_handle_vmgexit(struct kvm_vcpu *vcpu)
 
 		return snp_handle_ext_guest_req(svm, control->exit_info_1,
 						control->exit_info_2);
+	case SVM_VMGEXIT_SEV_TIO_GR:
+		if (!PAGE_ALIGNED(control->exit_info_1) ||
+		    !PAGE_ALIGNED(control->exit_info_2) ||
+		    control->exit_info_1 == control->exit_info_2) {
+			svm_vmgexit_bad_input(svm, GHCB_ERR_INVALID_INPUT);
+			return 1;
+		}
+
+		return snp_sev_tio_guest_request(vcpu, control->exit_info_1,
+						 control->exit_info_2);
+	case SVM_VMGEXIT_SEV_TIO_OP:
+		return snp_sev_tio_op(vcpu, control->exit_info_1, control->exit_info_2);
 	case SVM_VMGEXIT_UNSUPPORTED_EVENT:
 		/*
 		 * Note, the _guest_ is reporting an unsupported #VC, i.e. this
