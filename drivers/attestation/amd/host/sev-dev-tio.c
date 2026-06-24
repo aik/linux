@@ -183,14 +183,17 @@ static void *sla_to_data(struct sla_buffer_hdr *buf, u32 dobjid)
  */
 struct sev_data_tio_status {
 	u32 length;
-	u8 reserved[4];
+	u8 reserved[3];
+	u8 version;
 	u64 status_paddr;
 } __packed;
 
 /* TIO_INIT */
 struct sev_data_tio_init {
 	u32 length;
-	u8 reserved[12];
+	u8 reserved1[3];
+	u8 version;
+	u8 reserved2[8];
 } __packed;
 
 /*
@@ -204,7 +207,8 @@ struct sev_data_tio_init {
  */
 struct sev_data_tio_dev_create {
 	u32 length;
-	u8 reserved1[4];
+	u8 reserved1[3];
+	u8 version;
 	struct sla_addr_t dev_ctx_sla;
 	u16 device_id;
 	u16 root_port_id;
@@ -227,7 +231,8 @@ struct sev_data_tio_dev_create {
  */
 struct sev_data_tio_dev_connect {
 	u32 length;
-	u8 reserved1[4];
+	u8 reserved1[3];
+	u8 version;
 	struct spdm_ctrl spdm_ctrl;
 	u8 reserved2[8];
 	struct sla_addr_t dev_ctx_sla;
@@ -250,7 +255,9 @@ struct sev_data_tio_dev_connect {
 
 struct sev_data_tio_dev_disconnect {
 	u32 length;
-	u32 flags;
+	u8 flags;
+	u8 reserved[2];
+	u8 version;
 	struct spdm_ctrl spdm_ctrl;
 	struct sla_addr_t dev_ctx_sla;
 } __packed;
@@ -268,7 +275,9 @@ struct sev_data_tio_dev_disconnect {
 
 struct sev_data_tio_dev_meas {
 	u32 length;
-	u32 flags;
+	u8 flags;
+	u8 reserved[2];
+	u8 version;
 	struct spdm_ctrl spdm_ctrl;
 	struct sla_addr_t dev_ctx_sla;
 	u8 meas_nonce[32];
@@ -283,7 +292,8 @@ struct sev_data_tio_dev_meas {
  */
 struct sev_data_tio_dev_certs {
 	u32 length;
-	u8 reserved[4];
+	u8 reserved[3];
+	u8 version;
 	struct spdm_ctrl spdm_ctrl;
 	struct sla_addr_t dev_ctx_sla;
 } __packed;
@@ -298,7 +308,8 @@ struct sev_data_tio_dev_certs {
  */
 struct sev_data_tio_dev_reclaim {
 	u32 length;
-	u8 reserved[4];
+	u8 reserved[3];
+	u8 version;
 	struct sla_addr_t dev_ctx_sla;
 } __packed;
 
