@@ -13,3 +13,4 @@ obj-$(CONFIG_ATTESTATION_ARM_CCA_GUEST) += arm/
 obj-$(CONFIG_ATTESTATION_INTEL_TDX_GUEST) += intel/
 obj-$(CONFIG_ATTESTATION_SPDM) += spdm/
 obj-$(CONFIG_AMD_SEV_TIO_HOST) += amd/host/
+obj-$(CONFIG_AMD_SEV_TIO_GUEST) += amd/guest/

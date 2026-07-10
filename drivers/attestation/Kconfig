@@ -36,4 +36,6 @@ config ATTESTATION_SPDM
 	  activation after userspace accepts the exported evidence.
 
 source "drivers/attestation/amd/host/Kconfig"
+source "drivers/attestation/amd/guest/Kconfig"
+
 endif # ATTESTATION
