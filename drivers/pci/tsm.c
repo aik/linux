@@ -874,6 +874,8 @@ struct pci_tsm_mmio *pci_tsm_mmio_alloc_report(struct pci_dev *pdev,
 		entry->res.start = range.start;
 		entry->res.end = range.end;
 		entry->tsm_offset = tsm_offset;
+		entry->range_id = bar;
+		entry->res.flags = IORESOURCE_MEM;
 	}
 
 	return_ptr(mmio);
