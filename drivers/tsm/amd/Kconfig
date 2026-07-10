@@ -9,4 +9,16 @@ config AMD_SEV_TIO_HOST
 	  and connects, locks and unlocks TDISP capable devices using the
 	  SEV-TIO commands of the PSP, via the ccp driver.
 
-	  If you choose 'M' here, this module will be called sev-tio-host.
+	  If you choose 'M' here, this module will be called sev-host-tio.
+
+config AMD_SEV_TIO_GUEST
+	tristate "AMD SEV-TIO guest TSM driver"
+	depends on AMD_MEM_ENCRYPT && PCI
+	default ATTESTATION_AMD_SEV_GUEST
+	select PCI_TSM
+	help
+	  Guest side PCI TSM backend for AMD SEV-TIO. It implements locking,
+	  unlocking and DMA/MMIO setup of TDISP devices assigned to an SEV-SNP
+	  guest by talking to the PSP via the sev-guest device.
+
+	  If you choose 'M' here, this module will be called sev-guest-tio.

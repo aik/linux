@@ -26,6 +26,8 @@
 #include <uapi/linux/sev-guest.h>
 #include <uapi/linux/psp-sev.h>
 
+#include <linux/sev-tio-guest.h>
+
 #include <asm/svm.h>
 #include <asm/sev.h>
 
@@ -38,6 +40,8 @@ struct snp_guest_dev {
 	struct miscdevice misc;
 
 	struct snp_msg_desc *msg_desc;
+
+	struct tsm_dev *tsmdev;
 };
 
 /*
@@ -50,6 +54,10 @@ struct snp_guest_dev {
 static int vmpck_id = -1;
 module_param(vmpck_id, int, 0444);
 MODULE_PARM_DESC(vmpck_id, "The VMPCK ID to use when communicating with the PSP.");
+
+static bool tsm_enable = true;
+module_param(tsm_enable, bool, 0644);
+MODULE_PARM_DESC(tsm_enable, "Enable SEV TIO");
 
 static inline struct snp_guest_dev *to_snp_dev(struct file *file)
 {
@@ -674,6 +682,18 @@ static int __init sev_guest_probe(struct platform_device *pdev)
 	snp_dev->msg_desc = mdesc;
 	dev_info(dev, "Initialized SEV guest driver (using VMPCK%d communication key)\n",
 		 mdesc->vmpck_id);
+
+	u64 *sev_hv_features_ptr = dev_get_platdata(&pdev->dev);
+	if (!sev_hv_features_ptr || !(*sev_hv_features_ptr & GHCB_HV_FT_SNP_SEV_TIO))
+		tsm_enable = false;
+
+	if (tsm_enable) {
+		struct tsm_dev *tsmdev = sev_tio_guest_register(dev, mdesc);
+
+		if (!IS_ERR_OR_NULL(tsmdev))
+			snp_dev->tsmdev = tsmdev;
+	}
+
 	return 0;
 
 e_msg_init:
@@ -686,6 +706,8 @@ static void __exit sev_guest_remove(struct platform_device *pdev)
 {
 	struct snp_guest_dev *snp_dev = platform_get_drvdata(pdev);
 
+	if (snp_dev->tsmdev)
+		sev_tio_guest_unregister(snp_dev->tsmdev);
 	snp_msg_free(snp_dev->msg_desc);
 	misc_deregister(&snp_dev->misc);
 }
