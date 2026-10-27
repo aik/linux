@@ -370,6 +370,34 @@ int vfio_pci_set_power_state(struct vfio_pci_core_device *vdev, pci_power_t stat
 	return ret;
 }
 
+/**
+ * vfio_pci_core_pm_pin_d0() - resume a device and retain runtime PM
+ * @vdev: device whose runtime-PM reference is acquired
+ *
+ * Require D0 after resuming: explicit PMCSR writes can leave a
+ * runtime-active function in a lower power state. The caller must exclude
+ * explicit power-state changes while relying on this reference.
+ *
+ * Return: 0 with a reference to release using pm_runtime_put(), or a negative
+ * error with no reference held.
+ */
+int vfio_pci_core_pm_pin_d0(struct vfio_pci_core_device *vdev)
+{
+	int ret;
+
+	ret = pm_runtime_resume_and_get(&vdev->pdev->dev);
+	if (ret < 0)
+		return ret;
+
+	down_read(&vdev->memory_lock);
+	ret = vdev->pdev->current_state == PCI_D0 ? 0 : -EBUSY;
+	up_read(&vdev->memory_lock);
+	if (ret)
+		pm_runtime_put(&vdev->pdev->dev);
+
+	return ret;
+}
+
 static int vfio_pci_runtime_pm_entry(struct vfio_pci_core_device *vdev,
 				     struct eventfd_ctx *efdctx)
 {
