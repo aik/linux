@@ -37,6 +37,13 @@ struct vfio_device_set {
 };
 
 struct vfio_device {
+	/*
+	 * Serializes guest_memfd provider setup and teardown with device file
+	 * operations.
+	 */
+	struct rw_semaphore gmem_lock;
+	/* Updates hold gmem_lock for write and dev_set->lock; either permits reads. */
+	bool gmem_attached;
 	struct device *dev;
 	const struct vfio_device_ops *ops;
 	/*
