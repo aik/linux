@@ -290,6 +290,7 @@ static int vfio_init_device(struct vfio_device *device, struct device *dev,
 		return ret;
 	}
 
+	init_rwsem(&device->gmem_lock);
 	device->index = ret;
 	init_completion(&device->comp);
 	device->dev = dev;
