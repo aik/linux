@@ -75,7 +75,6 @@ void vfio_config_free(struct vfio_pci_core_device *vdev);
 int vfio_pci_set_power_state(struct vfio_pci_core_device *vdev,
 			     pci_power_t state);
 
-void vfio_pci_zap_and_down_write_memory_lock(struct vfio_pci_core_device *vdev);
 /* Success retains memory_lock through the hardware operation. */
 int vfio_pci_begin_bar_state_change(struct vfio_pci_core_device *vdev);
 void vfio_pci_end_bar_state_change(struct vfio_pci_core_device *vdev);
