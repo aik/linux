@@ -5,6 +5,7 @@
 #include <linux/file.h>
 #include <linux/cleanup.h>
 #include <linux/tsm.h>
+#include <linux/uaccess.h>
 
 #include "iommufd_private.h"
 
@@ -174,6 +175,53 @@ out_put_idev:
 	return rc;
 }
 
+static int iommufd_vdevice_set_tdisp_state(struct iommufd_vdevice *vdev,
+					   struct iommufd_ucmd *ucmd)
+{
+	struct iommu_vdevice_op *cmd = ucmd->cmd;
+	struct iommu_vdevice_op_set_tdisp_state_resp resp = {};
+	struct iommu_vdevice_op_set_tdisp_state state;
+	int ret;
+
+	if (!vdev->ops || !vdev->ops->set_tdisp_state)
+		return -EOPNOTSUPP;
+
+	/* The response is optional but must be complete if requested */
+	if (!cmd->resp_len != !cmd->resp_uptr ||
+	    (cmd->resp_len && cmd->resp_len < sizeof(resp)))
+		return -EINVAL;
+
+	if (cmd->req_len < sizeof(state))
+		return -EINVAL;
+
+	ret = copy_struct_from_user(&state, sizeof(state),
+				    u64_to_user_ptr(cmd->req_uptr), cmd->req_len);
+	if (ret)
+		return ret;
+
+	if (state.reserved)
+		return -EINVAL;
+
+	switch (state.target_state) {
+	case IOMMU_VDEVICE_TDISP_STATE_UNLOCKED:
+	case IOMMU_VDEVICE_TDISP_STATE_LOCKED:
+	case IOMMU_VDEVICE_TDISP_STATE_RUN:
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	ret = vdev->ops->set_tdisp_state(vdev, state.target_state, &resp.tdi_id);
+	if (ret || !cmd->resp_len)
+		return ret;
+
+	if (copy_to_user(u64_to_user_ptr(cmd->resp_uptr), &resp, sizeof(resp)))
+		return -EFAULT;
+
+	cmd->resp_len = sizeof(resp);
+	return iommufd_ucmd_respond(ucmd, sizeof(*cmd));
+}
+
 int iommufd_vdevice_op_ioctl(struct iommufd_ucmd *ucmd)
 {
 	struct iommu_vdevice_op *cmd = ucmd->cmd;
@@ -198,6 +246,9 @@ int iommufd_vdevice_op_ioctl(struct iommufd_ucmd *ucmd)
 	}
 
 	switch (cmd->op) {
+	case IOMMU_VDEVICE_OP_SET_TDISP_STATE:
+		ret = iommufd_vdevice_set_tdisp_state(vdev, ucmd);
+		break;
 	default:
 		ret = -EOPNOTSUPP;
 	}

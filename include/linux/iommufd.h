@@ -162,8 +162,29 @@ struct iommufd_vdevice {
 	void *mmio_provider_data;
 	bool (*has_private_mmio)(void *data);
 
+	/* Optional operations, set by vdevice_init() before publication. */
+	const struct iommufd_vdevice_ops *ops;
+
 	/* Clean up all driver-specific parts of an iommufd_vdevice */
 	void (*destroy)(struct iommufd_vdevice *vdev);
+};
+
+/**
+ * struct iommufd_vdevice_ops - Optional driver operations for a vDEVICE
+ * @set_tdisp_state: Change the vDEVICE's TDISP state. Return -EOPNOTSUPP if the
+ *                   transition is unsupported. The driver serializes this
+ *                   with other device state changes and checks whether the
+ *                   transition is safe. On success to LOCKED or RUN, @tdi_id
+ *                   is set to the ID the TSM assigned to the TDI (left as is
+ *                   otherwise). NULL if unsupported.
+ *
+ * Drivers may set iommufd_vdevice::ops in vdevice_init() to a static operations
+ * table and set supported_ops to the corresponding IOMMU_VDEVICE_OP_* bits.
+ * Leave ops NULL and supported_ops zero if no operations are supported.
+ */
+struct iommufd_vdevice_ops {
+	int (*set_tdisp_state)(struct iommufd_vdevice *vdev,
+			       enum iommu_vdevice_tdisp_state state, u64 *tdi_id);
 };
 
 struct iommufd_hw_queue {

@@ -1402,10 +1402,59 @@ struct iommu_hw_queue_alloc {
 #define IOMMU_HW_QUEUE_ALLOC _IO(IOMMUFD_TYPE, IOMMUFD_CMD_HW_QUEUE_ALLOC)
 
 /**
+ * enum iommu_vdevice_tdisp_state - Target TDISP state
+ * @IOMMU_VDEVICE_TDISP_STATE_UNLOCKED: Unlock the trusted device interface.
+ * @IOMMU_VDEVICE_TDISP_STATE_LOCKED: Lock the trusted device interface.
+ * @IOMMU_VDEVICE_TDISP_STATE_RUN: Start the trusted device interface.
+ */
+enum iommu_vdevice_tdisp_state {
+	IOMMU_VDEVICE_TDISP_STATE_UNLOCKED = 0,
+	IOMMU_VDEVICE_TDISP_STATE_LOCKED = 1,
+	IOMMU_VDEVICE_TDISP_STATE_RUN = 2,
+};
+
+/**
+ * struct iommu_vdevice_op_set_tdisp_state - IOMMU_VDEVICE_OP_SET_TDISP_STATE
+ * @target_state: One of enum iommu_vdevice_tdisp_state
+ * @reserved: Must be zero
+ *
+ * Change the vDEVICE's TDISP state. The backend checks whether the requested
+ * transition is supported and safe before changing the device state.
+ */
+struct iommu_vdevice_op_set_tdisp_state {
+	__u32 target_state;
+	__u32 reserved;
+};
+
+/**
+ * struct iommu_vdevice_op_set_tdisp_state_resp - SET_TDISP_STATE response
+ * @tdi_id: ID the TSM assigned to the TDI, zero if the TSM has none or if
+ *          the target state is UNLOCKED
+ *
+ * The TSM may assign a new ID on every transition to LOCKED, the VMM has to
+ * tell it to the guest which uses it in its requests to the TSM.
+ */
+struct iommu_vdevice_op_set_tdisp_state_resp {
+	__aligned_u64 tdi_id;
+};
+
+/**
+ * enum iommu_vdevice_ops - vDEVICE operations
+ * @IOMMU_VDEVICE_OP_SET_TDISP_STATE: Change TDISP state using
+ *                                 struct iommu_vdevice_op_set_tdisp_state.
+ *
+ * Further operations may be added. Unknown operations and operations not
+ * supported by the vDEVICE return -EOPNOTSUPP.
+ */
+enum iommu_vdevice_ops {
+	IOMMU_VDEVICE_OP_SET_TDISP_STATE = 0,
+};
+
+/**
  * struct iommu_vdevice_op - ioctl(IOMMU_VDEVICE_OP)
  * @size: sizeof(struct iommu_vdevice_op)
  * @vdevice_id: vDEVICE ID returned by IOMMU_VDEVICE_ALLOC
- * @op: Operation number; no operations are currently defined
+ * @op: One of enum iommu_vdevice_ops
  * @req_len: Size in bytes of the request at @req_uptr
  * @resp_len: Response buffer capacity in bytes on input; bytes written on success
  * @__reserved: Must be zero
@@ -1418,7 +1467,10 @@ struct iommu_hw_queue_alloc {
  * checked before changing device state. The ioctl returns 0 on success or a
  * negative error code.
  *
- * No operations are currently supported; the ioctl returns -EOPNOTSUPP.
+ * SET_TDISP_STATE requires at least the complete
+ * struct iommu_vdevice_op_set_tdisp_state. The response is optional: @resp_len
+ * and @resp_uptr must either both be zero or give room for the complete
+ * struct iommu_vdevice_op_set_tdisp_state_resp.
  */
 struct iommu_vdevice_op {
 	__u32 size;
