@@ -56,6 +56,12 @@ static int gmem_folio_lookup_pfn_range(struct inode *inode, void *provider,
 		pgoff_t index, unsigned long *pfn, size_t *nr_pages, u64 *pfn_attrs);
 static int gmem_folio_prepare_attributes(struct inode *inode, void *provider,
 		pgoff_t start, size_t nr_pages, u64 attrs, pgoff_t *err_index);
+static int gmem_folio_release_range(struct inode *inode, void *provider,
+		pgoff_t start, pgoff_t end, const unsigned long *pfn,
+		u64 pfn_attrs, bool release_backing);
+static int gmem_pfn_release_range(struct inode *inode, void *provider,
+		pgoff_t start, pgoff_t end, const unsigned long *pfn,
+		u64 pfn_attrs, bool release_backing);
 
 static __always_inline struct gmem_inode *GMEM_I(struct inode *inode)
 {
@@ -94,6 +100,7 @@ static const struct guest_memfd_provider_operations gmem_native_provider_ops = {
 	.get_pfn = gmem_folio_get_pfn,
 	.lookup_pfn_range = gmem_folio_lookup_pfn_range,
 	.prepare_attributes = gmem_folio_prepare_attributes,
+	.release_range = gmem_folio_release_range,
 };
 
 static bool gmem_provider_ops_valid(struct gmem_inode *gi,
@@ -141,6 +148,11 @@ static void gmem_provider_init_ops(struct gmem_inode *gi,
 		}
 		if (!ops->prepare_attributes)
 			gi->provider_operations.prepare_attributes = gmem_folio_prepare_attributes;
+		if (!ops->release_range)
+			gi->provider_operations.release_range = gmem_folio_release_range;
+	} else {
+		if (!ops->release_range)
+			gi->provider_operations.release_range = gmem_pfn_release_range;
 	}
 	gi->provider_ops = &gi->provider_operations;
 }
@@ -582,19 +594,66 @@ static void kvm_gmem_pfn_reclaim(struct gmem_inode *gi, pgoff_t start, pgoff_t e
 		cond_resched();
 	}
 }
-#else
-static void kvm_gmem_pfn_reclaim(struct gmem_inode *gi, pgoff_t start, pgoff_t end) {}
 #endif
+
+/*
+ * Folios are managed by the page cache. Truncation removes them, and the MM
+ * invokes ->free_folio(), which calls kvm_arch_gmem_reclaim(). Keep that
+ * cleanup in ->free_folio() instead of duplicating it in the release path.
+ */
+static int gmem_folio_release_range(struct inode *inode, void *provider,
+		pgoff_t start, pgoff_t end, const unsigned long *pfn,
+		u64 pfn_attrs, bool release_backing)
+{
+	loff_t offset = (loff_t)start << PAGE_SHIFT;
+	loff_t len = (loff_t)(end - start) << PAGE_SHIFT;
+
+	truncate_inode_pages_range(inode->i_mapping, offset, offset + len - 1);
+	return 0;
+}
+
+static void gmem_provider_reclaim(struct gmem_inode *gi, pgoff_t start,
+				  pgoff_t end, const unsigned long *pfn,
+				  u64 pfn_attrs)
+{
+#ifdef CONFIG_HAVE_KVM_ARCH_GMEM_RECLAIM
+	if (pfn_attrs & GUEST_MEMFD_PFN_MMIO)
+		return;
+	if (pfn)
+		kvm_arch_gmem_reclaim(*pfn, end - start);
+	else
+		kvm_gmem_pfn_reclaim(gi, start, end);
+#endif
+}
+
+static int gmem_pfn_release_range(struct inode *inode, void *provider,
+		pgoff_t start, pgoff_t end, const unsigned long *pfn,
+		u64 pfn_attrs, bool release_backing)
+{
+	struct gmem_inode *gi = GMEM_I(inode);
+
+	unmap_mapping_pages(inode->i_mapping, start, end - start, true);
+	gmem_provider_reclaim(gi, start, end, pfn, pfn_attrs);
+
+	if (release_backing)
+		gmem_provider_put_pfn_range(gi, start, end - start);
+
+	return 0;
+}
 
 static int __kvm_gmem_revoke(struct inode *inode, pgoff_t start,
 			      size_t nr_pages, const unsigned long *pfn,
-			      bool put_pfn_range)
+			      u64 pfn_attrs, bool release_backing)
 {
 	enum kvm_gfn_range_filter filter = kvm_gmem_get_all_gfns_filter(inode);
 	pgoff_t max_pages = i_size_read(inode) >> PAGE_SHIFT;
 	struct gmem_inode *gi = GMEM_I(inode);
-	loff_t offset, len;
+	const struct guest_memfd_provider_operations *ops = gi->provider_ops;
 	pgoff_t end;
+	int r;
+
+	if (!ops->release_range)
+		return -EOPNOTSUPP;
 
 	if (start >= max_pages)
 		return 0;
@@ -603,8 +662,6 @@ static int __kvm_gmem_revoke(struct inode *inode, pgoff_t start,
 	if (!nr_pages)
 		return 0;
 
-	offset = (loff_t)start << PAGE_SHIFT;
-	len = (loff_t)nr_pages << PAGE_SHIFT;
 	end = start + nr_pages;
 
 	/*
@@ -617,32 +674,20 @@ static int __kvm_gmem_revoke(struct inode *inode, pgoff_t start,
 
 	kvm_gmem_invalidate_start(inode, start, end, filter);
 
-	if (kvm_gmem_is_pfn_mode(GMEM_I(inode))) {
-		unmap_mapping_range(inode->i_mapping, offset, len, 0);
-#ifdef CONFIG_HAVE_KVM_ARCH_GMEM_RECLAIM
-		if (pfn)
-			kvm_arch_gmem_reclaim(*pfn, nr_pages);
-		else
-			kvm_gmem_pfn_reclaim(GMEM_I(inode), start, end);
-#endif
-		if (put_pfn_range)
-			gmem_provider_put_pfn_range(GMEM_I(inode), start, nr_pages);
-	} else {
-		truncate_inode_pages_range(inode->i_mapping, offset, offset + len - 1);
-	}
+	r = ops->release_range(inode, gi->provider, start, end, pfn, pfn_attrs,
+			       release_backing);
 
 	kvm_gmem_invalidate_end(inode, start, end);
 	gmem_provider_unlock_updates(gi);
-
 	filemap_invalidate_unlock(inode->i_mapping);
 
-	return 0;
+	return r;
 }
 
 static long kvm_gmem_punch_hole(struct inode *inode, loff_t offset, loff_t len)
 {
 	return __kvm_gmem_revoke(inode, offset >> PAGE_SHIFT, len >> PAGE_SHIFT,
-				 NULL, true);
+				 NULL, 0, true);
 }
 
 /**
@@ -653,6 +698,7 @@ static long kvm_gmem_punch_hole(struct inode *inode, loff_t offset, loff_t len)
  * @pfn:      The physical address / frame number being revoked. Directly
  *            reclaims this physical range without querying the provider's
  *            .lookup_pfn_range().
+ * @pfn_attrs: GUEST_MEMFD_PFN_* attributes of the supplied PFNs.
  *
  * guest_memfd will do everything to make sure the range revoked is no longer in
  * use across guest and host mappings, as well as reclaim any confidential
@@ -665,9 +711,9 @@ static long kvm_gmem_punch_hole(struct inode *inode, loff_t offset, loff_t len)
  * Return: 0 on success, or a negative error code on failure.
  */
 int kvm_gmem_revoke(struct inode *inode, pgoff_t start, size_t nr_pages,
-		    const unsigned long *pfn)
+		    const unsigned long *pfn, u64 pfn_attrs)
 {
-	return __kvm_gmem_revoke(inode, start, nr_pages, pfn, false);
+	return __kvm_gmem_revoke(inode, start, nr_pages, pfn, pfn_attrs, false);
 }
 EXPORT_SYMBOL_GPL(kvm_gmem_revoke);
 
@@ -1887,17 +1933,15 @@ static void kvm_gmem_destroy_inode(struct inode *inode)
 {
 	struct gmem_inode *gi = GMEM_I(inode);
 
-	/*
-	 * Skip if the provider was not yet set up, as iput() can reach this on
-	 * error paths before provider_ops is initialized.
-	 */
-	if (gi->provider_ops && kvm_gmem_is_pfn_mode(gi)) {
+	/* Provider setup may have failed before this inode was published. */
+	if (gi->provider_ops) {
 		pgoff_t nr_pages = i_size_read(inode) >> PAGE_SHIFT;
 
 		filemap_invalidate_lock(inode->i_mapping);
 		gmem_provider_lock_updates(gi);
-		kvm_gmem_pfn_reclaim(gi, 0, nr_pages);
-		gmem_provider_put_pfn_range(gi, 0, nr_pages);
+		if (nr_pages)
+			gi->provider_ops->release_range(inode, gi->provider, 0,
+							nr_pages, NULL, 0, true);
 		gmem_provider_unlock_updates(gi);
 		filemap_invalidate_unlock(inode->i_mapping);
 	}

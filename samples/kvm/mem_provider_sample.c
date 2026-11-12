@@ -88,7 +88,8 @@ static void mps_set_present(struct mps_info *info, unsigned long start,
 		if (info->gmem_inode) {
 			unsigned long pfn = info->base_pfn + start;
 
-			kvm_gmem_revoke(info->gmem_inode, start, end - start, &pfn);
+			kvm_gmem_revoke(info->gmem_inode, start, end - start,
+					&pfn, 0);
 			mps_zero_range(info, start, end - start);
 		}
 	}
