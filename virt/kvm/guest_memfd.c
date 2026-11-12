@@ -1317,6 +1317,27 @@ static int gmem_provider_make_shared(struct inode *inode, pgoff_t start,
 	return 0;
 }
 
+static void gmem_provider_update_attributes(struct inode *inode)
+{
+	struct gmem_inode *gi = GMEM_I(inode);
+	void *entry;
+	bool private = false;
+
+	MA_STATE(mas, &gi->attributes, 0, 0);
+
+	if (!gi->provider_ops->update_private_ranges)
+		return;
+
+	mas_for_each(&mas, entry, ULONG_MAX) {
+		if (kvm_gmem_get_attributes(&gi->vfs_inode, entry) &
+		    KVM_MEMORY_ATTRIBUTE_PRIVATE) {
+			private = true;
+			break;
+		}
+	}
+	gi->provider_ops->update_private_ranges(gi->provider, private);
+}
+
 static int __kvm_gmem_set_attributes(struct inode *inode, pgoff_t start,
 		size_t nr_pages, u64 attrs, pgoff_t *err_index)
 {
@@ -1369,8 +1390,10 @@ static int __kvm_gmem_set_attributes(struct inode *inode, pgoff_t start,
 	if (!to_private)
 		r = gmem_provider_make_shared(inode, start, end);
 
-	if (!r)
+	if (!r) {
 		mas_store_prealloc(&mas, xa_mk_value(attrs));
+		gmem_provider_update_attributes(inode);
+	}
 
 	if (r)
 		mas_destroy(&mas);
