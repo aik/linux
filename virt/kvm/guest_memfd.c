@@ -1110,79 +1110,71 @@ static int gmem_folio_prepare_attributes(struct inode *inode, void *provider,
 	return 0;
 }
 
-#ifdef CONFIG_HAVE_KVM_ARCH_GMEM_CONVERT
-static void kvm_gmem_make_shared(struct inode *inode, pgoff_t start, pgoff_t end)
+static int gmem_provider_make_shared(struct inode *inode, pgoff_t start,
+		pgoff_t end)
 {
+#ifdef CONFIG_HAVE_KVM_ARCH_GMEM_CONVERT
 	struct gmem_inode *gi = GMEM_I(inode);
-	struct folio_batch fbatch;
-	pgoff_t next = start;
-	int i;
+	void *entry;
 
-	if (kvm_gmem_is_pfn_mode(gi)) {
-		pgoff_t index;
+	MA_STATE(mas, &gi->attributes, start, start);
 
-		for (index = start; index < end; ) {
-			size_t step = 1;
+	if (!kvm_arch_has_gmem_convert())
+		return 0;
+
+	mas_for_each(&mas, entry, end - 1) {
+		pgoff_t first = max(start, mas.index);
+		pgoff_t last = min(end, mas.last + 1);
+
+		if (!(kvm_gmem_get_attributes(inode, entry) & KVM_MEMORY_ATTRIBUTE_PRIVATE))
+			continue;
+
+		while (first < last) {
 			size_t nr_pages;
-			kvm_pfn_t pfn;
 			u64 pfn_attrs;
+			kvm_pfn_t pfn;
+			int ret;
 
-			if (!gmem_provider_lookup_pfn_range(gi, index, &pfn, &nr_pages,
-							    &pfn_attrs)) {
-				step = min_t(size_t, nr_pages, end - index);
-				kvm_arch_gmem_make_shared(pfn, step);
+			ret = gmem_provider_lookup_pfn_range(gi, first, &pfn, &nr_pages,
+							     &pfn_attrs);
+			if (ret == -ENOENT) {
+				/*
+				 * Skip the reported hole, advancing at least one page
+				 * even if nr_pages is zero, but stop at the end of this
+				 * attribute range.
+				 */
+				first += min_t(size_t, max_t(size_t, nr_pages, 1),
+					       last - first);
+				cond_resched();
+				continue;
 			}
+			if (ret)
+				return ret;
 
-			index += step;
+			nr_pages = min_t(size_t, nr_pages, last - first);
+			kvm_arch_gmem_make_shared(pfn, nr_pages);
+			ret = 0;
+			if (ret)
+				return ret;
+
+			first += nr_pages;
 			cond_resched();
 		}
-		return;
 	}
-
-	folio_batch_init(&fbatch);
-	while (filemap_get_folios(inode->i_mapping, &next, end - 1, &fbatch)) {
-		for (i = 0; i < folio_batch_count(&fbatch); ++i) {
-			struct folio *folio = fbatch.folios[i];
-			pgoff_t start_index, end_index;
-			kvm_pfn_t start_pfn;
-			kvm_pfn_t nr_pages;
-
-			start_index = max(start, folio->index);
-			end_index = min(end, folio_next_index(folio));
-			/*
-			 * end_index is either in folio or points to
-			 * the first page of the next folio. Hence,
-			 * all pages in range [start_index, end_index)
-			 * are contiguous.
-			 */
-			start_pfn = folio_file_pfn(folio, start_index);
-			nr_pages = end_index - start_index;
-
-			kvm_arch_gmem_make_shared(start_pfn, nr_pages);
-		}
-
-		folio_batch_release(&fbatch);
-		cond_resched();
-	}
-}
-#else
-static void kvm_gmem_make_shared(struct inode *inode, pgoff_t start, pgoff_t end) {}
 #endif
+	return 0;
+}
 
 static int __kvm_gmem_set_attributes(struct inode *inode, pgoff_t start,
-				     size_t nr_pages, uint64_t attrs,
-				     pgoff_t *err_index)
+		size_t nr_pages, u64 attrs, pgoff_t *err_index)
 {
 	bool to_private = attrs & KVM_MEMORY_ATTRIBUTE_PRIVATE;
 	struct address_space *mapping = inode->i_mapping;
 	struct gmem_inode *gi = GMEM_I(inode);
 	enum kvm_gfn_range_filter filter;
 	pgoff_t end = start + nr_pages;
-	struct maple_tree *mt;
 	struct ma_state mas;
 	int r = 0;
-
-	mt = &gi->attributes;
 
 	*err_index = start;
 	filemap_invalidate_lock(mapping);
@@ -1190,7 +1182,7 @@ static int __kvm_gmem_set_attributes(struct inode *inode, pgoff_t start,
 	if (kvm_gmem_range_has_attributes(inode, start, nr_pages, attrs))
 		goto out;
 
-	mas_init(&mas, mt, start);
+	mas_init(&mas, &gi->attributes, start);
 	r = kvm_gmem_mas_preallocate(&mas, attrs, start, nr_pages);
 	if (r)
 		goto out;
@@ -1207,29 +1199,35 @@ static int __kvm_gmem_set_attributes(struct inode *inode, pgoff_t start,
 	if (gi->provider_ops->prepare_attributes) {
 		r = gi->provider_ops->prepare_attributes(inode, gi->provider, start,
 							nr_pages, attrs, err_index);
-		if (r) {
-			mas_destroy(&mas);
-			goto out;
-		}
+		if (r)
+			goto destroy;
 	}
-
-	/*
-	 * From this point on guest_memfd has performed necessary
-	 * checks and can proceed to do guest-breaking changes.
-	 */
 
 	gmem_provider_lock_updates(gi);
 
 	filter = to_private ? KVM_FILTER_SHARED : KVM_FILTER_PRIVATE;
 	kvm_gmem_invalidate_start(inode, start, end, filter);
 
-	if (!to_private && kvm_arch_has_gmem_convert())
-		kvm_gmem_make_shared(inode, start, end);
+	/*
+	 * Make existing pages host-accessible before publishing shared attributes.
+	 * Host faults map shared pages without performing architecture conversion.
+	 * Private conversion revokes host mappings here, but can defer making
+	 * pages private until a guest fault or prefault.
+	 */
+	if (!to_private)
+		r = gmem_provider_make_shared(inode, start, end);
 
-	mas_store_prealloc(&mas, xa_mk_value(attrs));
+	if (!r)
+		mas_store_prealloc(&mas, xa_mk_value(attrs));
 
+	if (r)
+		mas_destroy(&mas);
 	kvm_gmem_invalidate_end(inode, start, end);
 	gmem_provider_unlock_updates(gi);
+	goto out;
+
+destroy:
+	mas_destroy(&mas);
 out:
 	filemap_invalidate_unlock(mapping);
 	return r;
