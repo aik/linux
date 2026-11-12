@@ -1053,6 +1053,8 @@ static vm_fault_t gmem_pfn_fault(struct inode *inode, void *provider,
 	if (r)
 		return gmem_fault_error(r);
 
+	if (gmem_provider_is_device(gi))
+		prot = pgprot_decrypted(pgprot_noncached(prot));
 	ret = vmf_insert_pfn_prot(vmf->vma, vmf->address, handle.pfn, prot);
 	gmem_unlock_handle(&handle);
 	gmem_put_handle(&handle);
@@ -1114,6 +1116,11 @@ static const struct vm_operations_struct kvm_gmem_vm_ops = {
 #endif
 };
 
+/* Device PFNs have fixed addresses and do not use NUMA allocation policy. */
+static const struct vm_operations_struct kvm_gmem_device_vm_ops = {
+	.fault = kvm_gmem_fault_user_mapping,
+};
+
 static int gmem_folio_mmap(struct inode *inode, void *provider,
 		struct vm_area_struct *vma)
 {
@@ -1124,8 +1131,15 @@ static int gmem_folio_mmap(struct inode *inode, void *provider,
 static int gmem_pfn_mmap(struct inode *inode, void *provider,
 		struct vm_area_struct *vma)
 {
-	vm_flags_set(vma, VM_PFNMAP);
-	vma->vm_ops = &kvm_gmem_vm_ops;
+	struct gmem_inode *gi = GMEM_I(inode);
+
+	/* Keep device memory protections in the VMA for mprotect(). */
+	if (gmem_provider_is_device(gi))
+		vma->vm_page_prot = pgprot_decrypted(pgprot_noncached(vma->vm_page_prot));
+
+	vm_flags_set(vma, VM_IO | VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP);
+	vma->vm_ops = gmem_provider_is_device(gi) ? &kvm_gmem_device_vm_ops :
+						 &kvm_gmem_vm_ops;
 	return 0;
 }
 
