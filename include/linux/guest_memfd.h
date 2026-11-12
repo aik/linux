@@ -42,6 +42,13 @@ struct guest_memfd_handle {
  * @unlock: Release the provider lock taken by lock(). Called after guest
  *          invalidation ends and any successful attribute publication, with
  *          the inode invalidate lock still held.
+ * @prepare_attributes: Optional memory validation before conversion, under
+ *                      the inode invalidate lock for write, before taking
+ *                      the provider lock or starting guest invalidation. Host mappings have
+ *                      been removed for private conversion. Set @err_index on
+ *                      failure; it initially points to the range start. NULL
+ *                      selects folio validation for folio providers; for
+ *                      other providers, NULL skips this validation.
  * @alloc_folio: Allocate an uninserted folio for a given index and NUMA policy.
  *               Must return a pointer to a struct folio on success, or an
  *               ERR_PTR() error code on failure. Must never return NULL.
@@ -77,6 +84,8 @@ struct guest_memfd_provider_operations {
 	void (*release)(void *provider);
 	void (*lock)(void *provider);
 	void (*unlock)(void *provider);
+	int (*prepare_attributes)(struct inode *inode, void *provider, pgoff_t start,
+			size_t nr_pages, u64 memory_attrs, pgoff_t *err_index);
 	struct folio *(*alloc_folio)(void *provider, pgoff_t index,
 				     struct mempolicy *mpol);
 	void (*invalidate_folio)(void *provider, struct folio *folio);
