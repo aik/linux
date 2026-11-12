@@ -76,6 +76,10 @@ struct guest_memfd_handle {
  * @unlock: Release the provider lock taken by lock(). Called after guest
  *          invalidation ends and any successful attribute publication, with
  *          the inode invalidate lock still held.
+ * @update_private_ranges: Optional notification of whether committed private
+ *                         ranges remain. Called after attribute publication,
+ *                         and with false after final file cleanup, under the
+ *                         inode invalidate lock and any provider lock.
  * @prepare_attributes: Optional memory validation before conversion, under
  *                      the inode invalidate lock for write, before taking
  *                      the provider lock or starting guest invalidation. Host mappings have
@@ -144,6 +148,7 @@ struct guest_memfd_provider_operations {
 				     u32 flags);
 	void (*lock)(void *provider);
 	void (*unlock)(void *provider);
+	void (*update_private_ranges)(void *provider, bool has_private_ranges);
 	int (*prepare_attributes)(struct inode *inode, void *provider, pgoff_t start,
 			size_t nr_pages, u64 memory_attrs, pgoff_t *err_index);
 	int (*allocate_range)(struct inode *inode, void *provider,
