@@ -86,7 +86,7 @@ static bool kvm_gmem_is_pfn_mode(struct gmem_inode *gi)
 }
 
 static void *gmem_native_attach(struct inode *gmem_inode,
-				struct file *resource_file)
+		struct file *resource_file, struct kvm *kvm)
 {
 	return GMEM_I(gmem_inode);
 }
@@ -193,7 +193,8 @@ static void gmem_provider_init_ops(struct gmem_inode *gi,
 
 #define GMEM_RESOURCE_FD_NATIVE (-1)
 
-static int kvm_gmem_attach_resource(struct inode *inode, int resource_fd)
+static int kvm_gmem_attach_resource(struct kvm *kvm,
+		struct inode *inode, int resource_fd)
 {
 	struct gmem_inode *gi = GMEM_I(inode);
 	const struct guest_memfd_provider_operations *ops = NULL;
@@ -212,7 +213,7 @@ static int kvm_gmem_attach_resource(struct inode *inode, int resource_fd)
 	}
 
 	if (gmem_provider_ops_valid(gi, ops))
-		provider = ops->attach(inode, resource_file);
+		provider = ops->attach(inode, resource_file, kvm);
 
 	if (resource_file)
 		fput(resource_file);
@@ -1619,7 +1620,7 @@ static int __kvm_gmem_create(struct kvm *kvm, loff_t size, u64 flags, int resour
 	 */
 	smp_wmb();
 
-	err = kvm_gmem_attach_resource(inode, resource_fd);
+	err = kvm_gmem_attach_resource(kvm, inode, resource_fd);
 	if (err) {
 		fput(file);
 		put_unused_fd(fd);

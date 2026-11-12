@@ -152,7 +152,7 @@ static long mps_file_ioctl(struct file *file, unsigned int cmd,
 }
 
 static void *mps_gmem_attach(struct inode *gmem_inode,
-			     struct file *resource_file)
+		struct file *resource_file, struct kvm *kvm)
 {
 	struct mps_info *info = resource_file->private_data;
 
