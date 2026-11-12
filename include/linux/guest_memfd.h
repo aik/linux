@@ -3,6 +3,7 @@
 #define _LINUX_GUEST_MEMFD_H
 
 #include <linux/bits.h>
+#include <linux/mm_types.h>
 #include <linux/types.h>
 
 #define GUEST_MEMFD_PFN_MMIO	BIT_ULL(0)
@@ -61,6 +62,14 @@ struct guest_memfd_handle {
  *                 Supplying this without allocate_range()
  *                 supports a fixed memory range and disables fallocate(),
  *                 including hole punching.
+ * @mmap: Configure provider-specific VMA flags and operations after common
+ *        mapping permission checks. Supply with fault(), or omit both to
+ *        select folio/PFN host-mapping defaults.
+ * @fault: Resolve a shared host fault under the inode invalidate read lock.
+ *         Default folio helpers transfer a locked page reference to the MM
+ *         and return VM_FAULT_LOCKED; default PFN helpers insert the PFN with
+ *         its memory type and permissions, then release their temporary
+ *         reference.
  * @alloc_folio: Allocate an uninserted folio for a given index and NUMA policy.
  *               Must return a pointer to a struct folio on success, or an
  *               ERR_PTR() error code on failure. Must never return NULL.
@@ -72,6 +81,9 @@ struct guest_memfd_handle {
  *           guest_memfd_handle.folio for the core to unlock and release.
  *           PFN providers leave folio NULL and keep their PFNs stable until
  *           the caller releases the inode invalidate lock.
+ *           Folio providers supplying get_pfn() must also supply mmap() and
+ *           fault() when host mmap is enabled. The default fault expects a
+ *           locked folio reference in guest_memfd_handle.folio.
  * @lookup_pfn_range: Look up the PFN for a given index. Returns 0 on success
  *                    with the physical frame number in @pfn and the number of
  *                    contiguous pages the mapping is valid for in @nr_pages.
@@ -103,6 +115,8 @@ struct guest_memfd_provider_operations {
 	int (*release_range)(struct inode *inode, void *provider,
 			pgoff_t start, pgoff_t end, const unsigned long *pfn,
 			u64 pfn_attrs, bool release_backing);
+	int (*mmap)(struct inode *inode, void *provider, struct vm_area_struct *vma);
+	vm_fault_t (*fault)(struct inode *inode, void *provider, struct vm_fault *vmf);
 	struct folio *(*alloc_folio)(void *provider, pgoff_t index,
 				     struct mempolicy *mpol);
 	void (*invalidate_folio)(void *provider, struct folio *folio);
