@@ -178,8 +178,8 @@ static void mps_gmem_release(void *provider)
 	fput(resource_file);
 }
 
-static int mps_gmem_get_pfn(void *provider, pgoff_t index, unsigned long *pfn,
-			    int *max_order)
+static int mps_gmem_get_pfn(struct inode *inode, void *provider,
+		pgoff_t index, struct guest_memfd_handle *handle)
 {
 	struct file *resource_file = provider;
 	struct mps_info *info = resource_file->private_data;
@@ -190,9 +190,9 @@ static int mps_gmem_get_pfn(void *provider, pgoff_t index, unsigned long *pfn,
 	if (test_bit(index, info->absent))
 		return -EFAULT;
 
-	*pfn = info->base_pfn + index;
-	if (max_order)
-		*max_order = 0;
+	handle->pfn = info->base_pfn + index;
+	handle->max_order = 0;
+	handle->pfn_attrs = 0;
 
 	return 0;
 }
