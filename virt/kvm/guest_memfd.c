@@ -52,6 +52,8 @@ struct gmem_inode {
 
 static int gmem_folio_get_pfn(struct inode *inode, void *provider, pgoff_t index,
 		struct guest_memfd_handle *handle);
+static int gmem_folio_lookup_pfn_range(struct inode *inode, void *provider,
+		pgoff_t index, unsigned long *pfn, size_t *nr_pages, u64 *pfn_attrs);
 
 static __always_inline struct gmem_inode *GMEM_I(struct inode *inode)
 {
@@ -88,6 +90,7 @@ static const struct guest_memfd_provider_operations gmem_native_provider_ops = {
 	.attach = gmem_native_attach,
 	.alloc_folio = gmem_native_alloc_folio,
 	.get_pfn = gmem_folio_get_pfn,
+	.lookup_pfn_range = gmem_folio_lookup_pfn_range,
 };
 
 static bool gmem_provider_ops_valid(struct gmem_inode *gi,
@@ -129,8 +132,10 @@ static void gmem_provider_init_ops(struct gmem_inode *gi,
 {
 	gi->provider_operations = *ops;
 	if (ops->alloc_folio) {
-		if (!ops->get_pfn)
+		if (!ops->get_pfn) {
 			gi->provider_operations.get_pfn = gmem_folio_get_pfn;
+			gi->provider_operations.lookup_pfn_range = gmem_folio_lookup_pfn_range;
+		}
 	}
 	gi->provider_ops = &gi->provider_operations;
 }
@@ -239,13 +244,15 @@ static void gmem_put_handle(struct guest_memfd_handle *handle)
 
 #if defined(CONFIG_HAVE_KVM_ARCH_GMEM_CONVERT) || defined(CONFIG_HAVE_KVM_ARCH_GMEM_RECLAIM)
 static int gmem_provider_lookup_pfn_range(struct gmem_inode *gi, pgoff_t index,
-					  kvm_pfn_t *pfn, size_t *nr_pages)
+		kvm_pfn_t *pfn, size_t *nr_pages, u64 *pfn_attrs)
 {
 	unsigned long raw_pfn;
 	int r;
 
-	r = gi->provider_ops->lookup_pfn_range(gi->provider, index, &raw_pfn,
-					       nr_pages);
+	/* Initialize the length in case an error leaves it unset by the provider. */
+	*nr_pages = 0;
+	r = gi->provider_ops->lookup_pfn_range(&gi->vfs_inode, gi->provider, index, &raw_pfn,
+					       nr_pages, pfn_attrs);
 	if (r)
 		return r;
 
@@ -433,6 +440,38 @@ retry:
 	return folio;
 }
 
+/* Conversion holds invalidate_lock for write, excluding truncation/allocation. */
+static int gmem_folio_lookup_pfn_range(struct inode *inode, void *provider,
+		pgoff_t index, unsigned long *pfn, size_t *nr_pages, u64 *pfn_attrs)
+{
+	struct folio *folio;
+
+	lockdep_assert_held_write(&inode->i_mapping->invalidate_lock);
+	folio = filemap_get_folio(inode->i_mapping, index);
+	if (IS_ERR(folio)) {
+		struct folio_batch fbatch;
+		pgoff_t end = i_size_read(inode) >> PAGE_SHIFT;
+		pgoff_t next = index;
+
+		if (PTR_ERR(folio) != -ENOENT)
+			return PTR_ERR(folio);
+
+		folio_batch_init(&fbatch);
+		if (filemap_get_folios(inode->i_mapping, &next, end - 1, &fbatch)) {
+			end = fbatch.folios[0]->index;
+			folio_batch_release(&fbatch);
+		}
+		*nr_pages = end - index;
+		return -ENOENT;
+	}
+
+	*pfn = folio_file_pfn(folio, index);
+	*nr_pages = folio_next_index(folio) - index;
+	*pfn_attrs = 0;
+	folio_put(folio);
+	return 0;
+}
+
 static enum kvm_gfn_range_filter kvm_gmem_get_all_gfns_filter(struct inode *inode)
 {
 	if (gmem_in_place_conversion)
@@ -525,11 +564,14 @@ static void kvm_gmem_pfn_reclaim(struct gmem_inode *gi, pgoff_t start, pgoff_t e
 		size_t step = 1;
 		size_t nr_pages;
 		kvm_pfn_t pfn;
+		u64 pfn_attrs;
+		int ret;
 
-		if (!gmem_provider_lookup_pfn_range(gi, index, &pfn, &nr_pages)) {
-			step = min_t(size_t, nr_pages, end - index);
+		ret = gmem_provider_lookup_pfn_range(gi, index, &pfn, &nr_pages,
+						     &pfn_attrs);
+		step = min_t(size_t, max_t(size_t, nr_pages, 1), end - index);
+		if (!ret && !(pfn_attrs & GUEST_MEMFD_PFN_MMIO))
 			kvm_arch_gmem_reclaim(pfn, step);
-		}
 
 		index += step;
 		cond_resched();
@@ -1068,8 +1110,10 @@ static void kvm_gmem_make_shared(struct inode *inode, pgoff_t start, pgoff_t end
 			size_t step = 1;
 			size_t nr_pages;
 			kvm_pfn_t pfn;
+			u64 pfn_attrs;
 
-			if (!gmem_provider_lookup_pfn_range(gi, index, &pfn, &nr_pages)) {
+			if (!gmem_provider_lookup_pfn_range(gi, index, &pfn, &nr_pages,
+							    &pfn_attrs)) {
 				step = min_t(size_t, nr_pages, end - index);
 				kvm_arch_gmem_make_shared(pfn, step);
 			}

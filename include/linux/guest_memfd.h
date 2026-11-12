@@ -60,7 +60,10 @@ struct guest_memfd_handle {
  *                    is present. If backing memory is not available, return
  *                    -ENOENT. Return a negative error code on other failure.
  *                    The provider must define @get_pfn when @lookup_pfn_range
- *                    is defined.
+ *                    is defined, or omit both to use the folio helper.
+ *                    Lookup must not allocate memory or prepare it for access.
+ *                    PFNs remain stable under the inode invalidate lock and
+ *                    any provider lock held by conversion/reclaim callers.
  * @put_pfn_range: Release a range of PFNs previously obtained for a given
  *                 index.  The provider does not need to ensure that backing
  *                 memory is present. If backing memory is not available, the
@@ -79,8 +82,9 @@ struct guest_memfd_provider_operations {
 	void (*invalidate_folio)(void *provider, struct folio *folio);
 	int (*get_pfn)(struct inode *inode, void *provider, pgoff_t index,
 		       struct guest_memfd_handle *handle);
-	int (*lookup_pfn_range)(void *provider, pgoff_t index,
-				unsigned long *pfn, size_t *nr_pages);
+	int (*lookup_pfn_range)(struct inode *inode, void *provider, pgoff_t index,
+				unsigned long *pfn, size_t *nr_pages,
+				u64 *pfn_attrs);
 	void (*put_pfn_range)(void *provider, pgoff_t index, size_t nr_pages);
 };
 
