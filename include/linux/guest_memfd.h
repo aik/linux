@@ -49,12 +49,18 @@ struct guest_memfd_handle {
  *                      failure; it initially points to the range start. NULL
  *                      selects folio validation for folio providers; for
  *                      other providers, NULL skips this validation.
+ * @allocate_range: Preallocate [start, end), without architecture private
+ *                  preparation. Called with the inode invalidate lock held
+ *                  for read.
  * @release_range: Remove host mappings and release memory in [start, end),
  *                 after core guest invalidation, under the inode invalidate
  *                 write lock and any provider lock. Also called at final
  *                 inode cleanup, when no bindings remain. The optional pfn
  *                 identifies memory revoked by the provider. release_backing
  *                 is false for provider-initiated revocation, true otherwise.
+ *                 Supplying this without allocate_range()
+ *                 supports a fixed memory range and disables fallocate(),
+ *                 including hole punching.
  * @alloc_folio: Allocate an uninserted folio for a given index and NUMA policy.
  *               Must return a pointer to a struct folio on success, or an
  *               ERR_PTR() error code on failure. Must never return NULL.
@@ -92,6 +98,8 @@ struct guest_memfd_provider_operations {
 	void (*unlock)(void *provider);
 	int (*prepare_attributes)(struct inode *inode, void *provider, pgoff_t start,
 			size_t nr_pages, u64 memory_attrs, pgoff_t *err_index);
+	int (*allocate_range)(struct inode *inode, void *provider,
+			      pgoff_t start, pgoff_t end);
 	int (*release_range)(struct inode *inode, void *provider,
 			pgoff_t start, pgoff_t end, const unsigned long *pfn,
 			u64 pfn_attrs, bool release_backing);
