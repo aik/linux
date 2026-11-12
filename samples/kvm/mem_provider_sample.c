@@ -197,8 +197,9 @@ static int mps_gmem_get_pfn(struct inode *inode, void *provider,
 	return 0;
 }
 
-static int mps_gmem_lookup_pfn_range(void *provider, pgoff_t index,
-				     unsigned long *pfn, size_t *nr_pages)
+static int mps_gmem_lookup_pfn_range(struct inode *inode, void *provider,
+		pgoff_t index, unsigned long *pfn,
+		size_t *nr_pages, u64 *pfn_attrs)
 {
 	struct file *resource_file = provider;
 	struct mps_info *info = resource_file->private_data;
@@ -211,6 +212,7 @@ static int mps_gmem_lookup_pfn_range(void *provider, pgoff_t index,
 
 	*pfn = info->base_pfn + index;
 	*nr_pages = 1;
+	*pfn_attrs = 0;
 	return 0;
 }
 
