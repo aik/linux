@@ -18,6 +18,11 @@ struct mempolicy;
  * @pfn_attrs: GUEST_MEMFD_PFN_* memory type and permissions
  * @max_order: Largest order of a contiguous range with the same PFN attributes
  * @folio: Optional locked folio reference, managed by the core
+ *
+ * The core unlocks the folio before dropping its reference. Population keeps
+ * the reference while its callback runs without the folio lock. A host folio
+ * fault instead transfers the locked reference to the MM. PFN providers leave
+ * @folio NULL and keep their PFNs stable under the inode invalidate lock.
  */
 struct guest_memfd_handle {
 	unsigned long pfn;
@@ -35,13 +40,13 @@ struct guest_memfd_handle {
  *               Must return a pointer to a struct folio on success, or an
  *               ERR_PTR() error code on failure. Must never return NULL.
  * @invalidate_folio: Notify provider that a folio has been invalidated.
- * @get_pfn: Obtain a PFN for a given index. The provider must ensure backing
- *           memory is present and is responsible for its contents, such as
- *           zeroing if necessary. On success, return 0 with the physical frame
- *           number in @pfn and, if @max_order is non-NULL, the maximum page
- *           order of contiguous backing memory containing @pfn. Returns a
- *           negative error code on failure. The provider must define
- *           @lookup_pfn_range when @get_pfn is defined.
+ * @get_pfn: Get the PFN for initialized memory at an index. Return zero on
+ *           success or a negative error code. Called with the inode
+ *           invalidate lock held. Fill the handle with its PFN, attributes
+ *           and order. Folio helpers also return a locked folio reference in
+ *           guest_memfd_handle.folio for the core to unlock and release.
+ *           PFN providers leave folio NULL and keep their PFNs stable until
+ *           the caller releases the inode invalidate lock.
  * @lookup_pfn_range: Look up the PFN for a given index. Returns 0 on success
  *                    with the physical frame number in @pfn and the number of
  *                    contiguous pages the mapping is valid for in @nr_pages.
@@ -64,8 +69,8 @@ struct guest_memfd_provider_operations {
 	struct folio *(*alloc_folio)(void *provider, pgoff_t index,
 				     struct mempolicy *mpol);
 	void (*invalidate_folio)(void *provider, struct folio *folio);
-	int (*get_pfn)(void *provider, pgoff_t index, unsigned long *pfn,
-		       int *max_order);
+	int (*get_pfn)(struct inode *inode, void *provider, pgoff_t index,
+		       struct guest_memfd_handle *handle);
 	int (*lookup_pfn_range)(void *provider, pgoff_t index,
 				unsigned long *pfn, size_t *nr_pages);
 	void (*put_pfn_range)(void *provider, pgoff_t index, size_t nr_pages);
