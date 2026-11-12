@@ -66,6 +66,14 @@ static int gmem_folio_release_range(struct inode *inode, void *provider,
 static int gmem_pfn_release_range(struct inode *inode, void *provider,
 		pgoff_t start, pgoff_t end, const unsigned long *pfn,
 		u64 pfn_attrs, bool release_backing);
+static int gmem_folio_mmap(struct inode *inode, void *provider,
+		struct vm_area_struct *vma);
+static int gmem_pfn_mmap(struct inode *inode, void *provider,
+		struct vm_area_struct *vma);
+static vm_fault_t gmem_folio_fault(struct inode *inode, void *provider,
+		struct vm_fault *vmf);
+static vm_fault_t gmem_pfn_fault(struct inode *inode, void *provider,
+		struct vm_fault *vmf);
 
 static __always_inline struct gmem_inode *GMEM_I(struct inode *inode)
 {
@@ -106,6 +114,8 @@ static const struct guest_memfd_provider_operations gmem_native_provider_ops = {
 	.prepare_attributes = gmem_folio_prepare_attributes,
 	.allocate_range = gmem_folio_allocate_range,
 	.release_range = gmem_folio_release_range,
+	.mmap = gmem_folio_mmap,
+	.fault = gmem_folio_fault,
 };
 
 static bool gmem_provider_ops_valid(struct gmem_inode *gi,
@@ -131,8 +141,11 @@ static bool gmem_provider_ops_valid(struct gmem_inode *gi,
 	if (ops->allocate_range && !ops->release_range)
 		return false;
 
-	/* Custom folio get_pfn() needs matching host mapping callbacks. */
-	if (ops->alloc_folio && ops->get_pfn &&
+	if (!!ops->mmap != !!ops->fault)
+		return false;
+
+	/* The default host fault expects a locked folio in guest_memfd_handle.folio. */
+	if (ops->alloc_folio && ops->get_pfn && !ops->fault &&
 	    (gi->flags & GUEST_MEMFD_FLAG_MMAP))
 		return false;
 
@@ -161,10 +174,18 @@ static void gmem_provider_init_ops(struct gmem_inode *gi,
 			gi->provider_operations.allocate_range = gmem_folio_allocate_range;
 			gi->provider_operations.release_range = gmem_folio_release_range;
 		}
+		if (!ops->mmap) {
+			gi->provider_operations.mmap = gmem_folio_mmap;
+			gi->provider_operations.fault = gmem_folio_fault;
+		}
 	} else {
 		if (!ops->release_range) {
 			gi->provider_operations.allocate_range = gmem_pfn_allocate_range;
 			gi->provider_operations.release_range = gmem_pfn_release_range;
+		}
+		if (!ops->mmap) {
+			gi->provider_operations.mmap = gmem_pfn_mmap;
+			gi->provider_operations.fault = gmem_pfn_fault;
 		}
 	}
 	gi->provider_ops = &gi->provider_operations;
@@ -958,63 +979,69 @@ static bool kvm_gmem_supports_mmap(struct inode *inode)
 	return GMEM_I(inode)->flags & GUEST_MEMFD_FLAG_MMAP;
 }
 
+static vm_fault_t gmem_fault_error(int ret)
+{
+	return ret == -EAGAIN ? VM_FAULT_RETRY : vmf_error(ret);
+}
+
+static vm_fault_t gmem_folio_fault(struct inode *inode, void *provider,
+		struct vm_fault *vmf)
+{
+	struct gmem_inode *gi = GMEM_I(inode);
+	struct guest_memfd_handle handle;
+	struct folio *folio;
+	int ret;
+
+	ret = gmem_provider_get_pfn(gi, vmf->pgoff, &handle);
+	if (ret)
+		return gmem_fault_error(ret);
+
+	folio = handle.folio;
+	if (WARN_ON_ONCE(folio_test_large(folio))) {
+		gmem_unlock_handle(&handle);
+		gmem_put_handle(&handle);
+		return VM_FAULT_SIGBUS;
+	}
+
+	/* Pass the locked folio reference to the MM fault handler. */
+	vmf->page = folio_file_page(folio, vmf->pgoff);
+	return VM_FAULT_LOCKED;
+}
+
+static vm_fault_t gmem_pfn_fault(struct inode *inode, void *provider,
+		struct vm_fault *vmf)
+{
+	struct gmem_inode *gi = GMEM_I(inode);
+	pgprot_t prot = vmf->vma->vm_page_prot;
+	struct guest_memfd_handle handle;
+	vm_fault_t ret;
+	int r;
+
+	r = gmem_provider_get_pfn(gi, vmf->pgoff, &handle);
+	if (r)
+		return gmem_fault_error(r);
+
+	ret = vmf_insert_pfn_prot(vmf->vma, vmf->address, handle.pfn, prot);
+	gmem_unlock_handle(&handle);
+	gmem_put_handle(&handle);
+	return ret;
+}
+
 static vm_fault_t kvm_gmem_fault_user_mapping(struct vm_fault *vmf)
 {
 	struct inode *inode = file_inode(vmf->vma->vm_file);
 	struct gmem_inode *gi = GMEM_I(inode);
-	vm_fault_t ret = VM_FAULT_LOCKED;
-	struct folio *folio = NULL;
-	struct guest_memfd_handle handle;
-	int r = 0;
+	vm_fault_t ret;
 
 	if (((loff_t)vmf->pgoff << PAGE_SHIFT) >= i_size_read(inode))
 		return VM_FAULT_SIGBUS;
 
 	filemap_invalidate_lock_shared(inode->i_mapping);
-	if (!kvm_gmem_is_shared_mem(inode, vmf->pgoff)) {
-		r = -EACCES;
-	} else if (kvm_gmem_is_pfn_mode(gi)) {
-		r = gmem_provider_get_pfn(gi, vmf->pgoff, &handle);
-		if (!r) {
-			ret = vmf_insert_pfn(vmf->vma, vmf->address, handle.pfn);
-			gmem_unlock_handle(&handle);
-			gmem_put_handle(&handle);
-		}
-	} else {
-		folio = kvm_gmem_get_folio(inode, vmf->pgoff);
-		if (IS_ERR(folio))
-			r = PTR_ERR(folio);
-	}
-	filemap_invalidate_unlock_shared(inode->i_mapping);
-
-	if (r) {
-		if (r == -EAGAIN)
-			return VM_FAULT_RETRY;
-
-		return vmf_error(r);
-	}
-
-	if (kvm_gmem_is_pfn_mode(gi))
-		return ret;
-
-	if (WARN_ON_ONCE(folio_test_large(folio))) {
+	if (!kvm_gmem_is_shared_mem(inode, vmf->pgoff))
 		ret = VM_FAULT_SIGBUS;
-		goto out_folio;
-	}
-
-	if (!folio_test_uptodate(folio)) {
-		clear_highpage(folio_page(folio, 0));
-		folio_mark_uptodate(folio);
-	}
-
-	vmf->page = folio_file_page(folio, vmf->pgoff);
-
-out_folio:
-	if (ret != VM_FAULT_LOCKED) {
-		folio_unlock(folio);
-		folio_put(folio);
-	}
-
+	else
+		ret = gi->provider_ops->fault(inode, gi->provider, vmf);
+	filemap_invalidate_unlock_shared(inode->i_mapping);
 	return ret;
 }
 
@@ -1055,11 +1082,27 @@ static const struct vm_operations_struct kvm_gmem_vm_ops = {
 #endif
 };
 
+static int gmem_folio_mmap(struct inode *inode, void *provider,
+		struct vm_area_struct *vma)
+{
+	vma->vm_ops = &kvm_gmem_vm_ops;
+	return 0;
+}
+
+static int gmem_pfn_mmap(struct inode *inode, void *provider,
+		struct vm_area_struct *vma)
+{
+	vm_flags_set(vma, VM_PFNMAP);
+	vma->vm_ops = &kvm_gmem_vm_ops;
+	return 0;
+}
+
 static int kvm_gmem_mmap(struct file *file, struct vm_area_struct *vma)
 {
-	struct gmem_inode *gi = GMEM_I(file_inode(file));
+	struct inode *inode = file_inode(file);
+	struct gmem_inode *gi = GMEM_I(inode);
 
-	if (!kvm_gmem_supports_mmap(file_inode(file)))
+	if (!kvm_gmem_supports_mmap(inode))
 		return -ENODEV;
 
 	if ((vma->vm_flags & (VM_SHARED | VM_MAYSHARE)) !=
@@ -1067,12 +1110,7 @@ static int kvm_gmem_mmap(struct file *file, struct vm_area_struct *vma)
 		return -EINVAL;
 	}
 
-	if (kvm_gmem_is_pfn_mode(gi))
-		vm_flags_set(vma, VM_PFNMAP);
-
-	vma->vm_ops = &kvm_gmem_vm_ops;
-
-	return 0;
+	return gi->provider_ops->mmap(inode, gi->provider, vma);
 }
 
 bool kvm_gmem_is_private_gfn(struct kvm *kvm, gfn_t gfn)
