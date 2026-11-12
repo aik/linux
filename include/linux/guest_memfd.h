@@ -2,12 +2,29 @@
 #ifndef _LINUX_GUEST_MEMFD_H
 #define _LINUX_GUEST_MEMFD_H
 
+#include <linux/bits.h>
 #include <linux/types.h>
+
+#define GUEST_MEMFD_PFN_MMIO	BIT_ULL(0)
 
 struct file;
 struct folio;
 struct inode;
 struct mempolicy;
+
+/**
+ * struct guest_memfd_handle - PFN information and an optional folio reference
+ * @pfn: Physical frame number
+ * @pfn_attrs: GUEST_MEMFD_PFN_* memory type and permissions
+ * @max_order: Largest order of a contiguous range with the same PFN attributes
+ * @folio: Optional locked folio reference, managed by the core
+ */
+struct guest_memfd_handle {
+	unsigned long pfn;
+	u64 pfn_attrs;
+	int max_order;
+	struct folio *folio;
+};
 
 /**
  * struct guest_memfd_provider_operations - Operations for external memory providers
