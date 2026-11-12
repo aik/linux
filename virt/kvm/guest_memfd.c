@@ -96,6 +96,9 @@ static bool gmem_provider_ops_valid(struct gmem_inode *gi,
 	if (!ops || !ops->attach)
 		return false;
 
+	if (!!ops->lock != !!ops->unlock)
+		return false;
+
 	if (ops == &gmem_native_provider_ops)
 		return !kvm_gmem_is_pfn_mode(gi);
 
@@ -267,6 +270,42 @@ static void gmem_provider_put_pfn_range(struct gmem_inode *gi, pgoff_t index,
 {
 	if (gi->provider_ops && gi->provider_ops->put_pfn_range)
 		gi->provider_ops->put_pfn_range(gi->provider, index, nr_pages);
+}
+
+/**
+ * gmem_provider_lock_updates - Take the provider lock for memory updates
+ * @gi: guest_memfd inode containing the attached provider
+ *
+ * Prevent providers from moving or reassigning memory during guest
+ * invalidation, attribute conversion/publication, revocation, unbinding and
+ * final cleanup. Pair with gmem_provider_unlock_updates(). Providers
+ * requiring no additional locking may omit both lock() and unlock().
+ *
+ * This is separate from locking inside get_pfn(); it neither acquires a PFN
+ * reference nor pairs with gmem_unlock_handle().
+ *
+ * Caller holds the inode invalidate lock for write through
+ * gmem_provider_unlock_updates().
+ */
+static void gmem_provider_lock_updates(struct gmem_inode *gi)
+{
+	if (gi->provider_ops && gi->provider_ops->lock)
+		gi->provider_ops->lock(gi->provider);
+}
+
+/**
+ * gmem_provider_unlock_updates - Release the provider lock for memory updates
+ * @gi: guest_memfd inode passed to gmem_provider_lock_updates()
+ *
+ * Release the provider lock after guest invalidation and any attribute
+ * publication are complete. This does not unlock or put an individual PFN reference.
+ *
+ * Caller holds the inode invalidate lock for write.
+ */
+static void gmem_provider_unlock_updates(struct gmem_inode *gi)
+{
+	if (gi->provider_ops && gi->provider_ops->unlock)
+		gi->provider_ops->unlock(gi->provider);
 }
 
 static void gmem_provider_release(struct gmem_inode *gi)
@@ -506,6 +545,7 @@ static int __kvm_gmem_revoke(struct inode *inode, pgoff_t start,
 {
 	enum kvm_gfn_range_filter filter = kvm_gmem_get_all_gfns_filter(inode);
 	pgoff_t max_pages = i_size_read(inode) >> PAGE_SHIFT;
+	struct gmem_inode *gi = GMEM_I(inode);
 	loff_t offset, len;
 	pgoff_t end;
 
@@ -526,6 +566,8 @@ static int __kvm_gmem_revoke(struct inode *inode, pgoff_t start,
 	 */
 	filemap_invalidate_lock(inode->i_mapping);
 
+	gmem_provider_lock_updates(gi);
+
 	kvm_gmem_invalidate_start(inode, start, end, filter);
 
 	if (kvm_gmem_is_pfn_mode(GMEM_I(inode))) {
@@ -543,6 +585,7 @@ static int __kvm_gmem_revoke(struct inode *inode, pgoff_t start,
 	}
 
 	kvm_gmem_invalidate_end(inode, start, end);
+	gmem_provider_unlock_updates(gi);
 
 	filemap_invalidate_unlock(inode->i_mapping);
 
@@ -1118,6 +1161,8 @@ static int __kvm_gmem_set_attributes(struct inode *inode, pgoff_t start,
 	 * checks and can proceed to do guest-breaking changes.
 	 */
 
+	gmem_provider_lock_updates(gi);
+
 	filter = to_private ? KVM_FILTER_SHARED : KVM_FILTER_PRIVATE;
 	kvm_gmem_invalidate_start(inode, start, end, filter);
 
@@ -1127,6 +1172,7 @@ static int __kvm_gmem_set_attributes(struct inode *inode, pgoff_t start,
 	mas_store_prealloc(&mas, xa_mk_value(attrs));
 
 	kvm_gmem_invalidate_end(inode, start, end);
+	gmem_provider_unlock_updates(gi);
 out:
 	filemap_invalidate_unlock(mapping);
 	return r;
@@ -1793,8 +1839,12 @@ static void kvm_gmem_destroy_inode(struct inode *inode)
 	if (gi->provider_ops && kvm_gmem_is_pfn_mode(gi)) {
 		pgoff_t nr_pages = i_size_read(inode) >> PAGE_SHIFT;
 
+		filemap_invalidate_lock(inode->i_mapping);
+		gmem_provider_lock_updates(gi);
 		kvm_gmem_pfn_reclaim(gi, 0, nr_pages);
 		gmem_provider_put_pfn_range(gi, 0, nr_pages);
+		gmem_provider_unlock_updates(gi);
+		filemap_invalidate_unlock(inode->i_mapping);
 	}
 
 	gmem_provider_release(gi);
