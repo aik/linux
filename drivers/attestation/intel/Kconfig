@@ -5,7 +5,8 @@ config ATTESTATION_INTEL_TDX_GUEST
 	help
 	  Driver for the TDX guest signed evidence from the Root of Trust of the
 	  TDX platform for confidential VMs. The quote includes 4 extendable
-	  measurement registers.
+	  measurement registers. With ATTESTATION, it also registers a TDX
+	  attestation device.
 
 	  Reports are available in user-created directories under
 	  /sys/kernel/config/tsm/report/ with provider "tdx_guest".
