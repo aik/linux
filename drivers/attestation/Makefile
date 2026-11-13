@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0
 attestation-y := \
 	core/core.o \
+	core/mr.o \
 	tsm-mr.o \
 	tsm-report.o
 obj-$(CONFIG_ATTESTATION) += attestation.o
