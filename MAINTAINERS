@@ -28586,6 +28586,8 @@ F:	drivers/pci/tsm.c
 F:	drivers/virt/coco/guest/
 F:	drivers/virt/coco/tsm-core.c
 F:	include/linux/*tsm*.h
+F:	include/linux/cc_shared.h
+F:	mm/cc_shared.c
 F:	samples/tsm-mr/
 
 TRUSTED SERVICES TEE DRIVER
