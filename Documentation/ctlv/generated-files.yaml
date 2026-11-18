@@ -30,3 +30,10 @@ families:
       uapi-header: include/uapi/ctlv/ctlv_attestation_tdx_gen.h
       kernel-header: drivers/attestation/intel/ctlv_attestation_tdx_gen.h
       kernel-source: drivers/attestation/intel/ctlv_attestation_tdx_gen.c
+
+  - name: ctlv-attestation-spdm
+    source: Documentation/ctlv/specs/ctlv-attestation-spdm.yaml
+    outputs:
+      uapi-header: include/uapi/ctlv/ctlv_attestation_spdm_gen.h
+      kernel-header: drivers/attestation/spdm/ctlv_attestation_spdm_gen.h
+      kernel-source: drivers/attestation/spdm/ctlv_attestation_spdm_gen.c
