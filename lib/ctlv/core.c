@@ -804,6 +804,48 @@ static const struct ctlv_ext_ops *ctlv_ext_ops_find(const struct ctlv *ctlv,
 }
 
 /**
+ * ctlv_ext_request - Select a validated extension-point request scope.
+ * @ctx: operation context
+ * @record: input record selected by the declaring family's generated helper
+ *
+ * Bind the record to the filling family's members before passing it to that
+ * family. This selects an existing validated scope; it does not parse input
+ * again or invoke an output fill callback.
+ *
+ * Return: 0 on success, -EOPNOTSUPP for an unfilled point, or -EINVAL when
+ * the record is not an extension point or its validated scope is missing.
+ */
+int ctlv_ext_request(struct ctlv_op_ctx *ctx, struct ctlv_cursor *record)
+{
+	const struct ctlv_schema_tree *tree = record->tree;
+	u32 index;
+
+	if (!tree)
+		return -EINVAL;
+
+	for (index = 0; index < tree->ext_schemas_count; index++) {
+		const struct ctlv_ext_schema *ext_schema = &tree->ext_schemas[index];
+		const struct ctlv_ext_fill_schema *fill_schema;
+
+		if (ext_schema->node != record->node)
+			continue;
+
+		fill_schema = ctlv_schema_fill(ctx->family, ext_schema->family_id,
+					       ext_schema->ext_id);
+		if (!fill_schema)
+			return -EOPNOTSUPP;
+
+		if (ctlv_message_input_rebind(record, &fill_schema->members, 0))
+			return 0;
+
+		return -EINVAL;
+	}
+
+	return -EINVAL;
+}
+EXPORT_SYMBOL_NS_GPL(ctlv_ext_request, "CTLV");
+
+/**
  * ctlv_ext_fill - Delegate an extension-point output record.
  * @ctx: operation context
  * @request: validated request root

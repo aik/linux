@@ -63,8 +63,14 @@ attestation_challenge_lengths_valid(const struct attestation_evidence_supported_
 {
 	size_t index;
 
-	if (object->evidence_class != ATTESTATION_EVIDENCE_SIGNED)
+	if (object->evidence_class != ATTESTATION_EVIDENCE_SIGNED &&
+	    object->evidence_class != ATTESTATION_EVIDENCE_BUNDLE)
 		return !object->challenge_lengths_count;
+
+	if (object->evidence_class == ATTESTATION_EVIDENCE_BUNDLE &&
+	    !object->challenge_lengths_count)
+		return true;
+
 	if (!object->challenge_lengths || !object->challenge_lengths_count ||
 	    object->challenge_lengths_count > ATTESTATION_CHALLENGE_LENGTHS_MAX)
 		return false;
@@ -122,7 +128,7 @@ static int attestation_evidence_caps_validate(const struct attestation_provider 
 		const struct attestation_evidence_supported_object *object = &caps->objects[index];
 
 		if (object->evidence_class < ATTESTATION_EVIDENCE_SIGNED ||
-		    object->evidence_class > ATTESTATION_EVIDENCE_EVENT_LOG ||
+		    object->evidence_class > ATTESTATION_EVIDENCE_BUNDLE ||
 		    !attestation_formats_valid(object, vendor_max) ||
 		    !attestation_challenge_lengths_valid(object) ||
 		    !object->max_length || object->max_length > UINT_MAX)
