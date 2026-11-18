@@ -117,6 +117,7 @@ void ctlv_file_close(struct ctlv_file *cfile);
 void ctlv_record_end(struct ctlv_cursor *child);
 void ctlv_record_cancel(struct ctlv_cursor *child);
 
+int ctlv_ext_request(struct ctlv_op_ctx *ctx, struct ctlv_cursor *record);
 int ctlv_ext_fill(struct ctlv_op_ctx *ctx, const struct ctlv_cursor *request,
 		  struct ctlv_cursor *record);
 int ctlv_op_error(struct ctlv_op_ctx *ctx, int error, const char *message);

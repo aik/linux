@@ -16,6 +16,9 @@ enums:
     # The platform's log of what firmware and the boot chain measured into
     # the MRs. Later extends, through mr-extend or otherwise, are not in it.
     - event-log
+    # A typed evidence container. Its format defines required objects and
+    # any nonce-bearing collection; the container itself need not be signed.
+    - bundle
   # A layout of an evidence object that a standard defines.
   evidence-format:
     # The log area of an ACPI CCEL table, a TCG crypto-agile event log.
@@ -103,18 +106,19 @@ ops:
       # The device's family's fields.
       info: extension device-info
 
-  # Evidence objects, written into the caller's blobs. A signed object is made
-  # by the call, over the challenge, and never reused; the others are read as
-  # they stand at the call.
+  # Evidence objects, written into the caller's blobs. Signed objects are
+  # produced over the challenge. The provider defines how evidence is refreshed;
+  # retrying a transfer may run firmware again.
   evidence-get:
     type: action
     fd-access: read-write
     availability: dynamic
     optional: true
     request:
-      # Bound into each signed object named: pass a verifier's nonce, or a hash
-      # binding one to your context, never data a peer chose. Present exactly
-      # when a signed object is named, and of a length each of them takes.
+      # Bound into each signed object or nonce-bearing bundle named. Pass a
+      # verifier's nonce or a hash binding one to your context, never data a
+      # peer chose. Present exactly when an object requires it, with a length
+      # every such object accepts.
       challenge?: binary(1..4K)
       # The objects to produce, each named once.
       objects[16]:
@@ -124,6 +128,8 @@ ops:
         # EMSGSIZE, and error-info's required-length says how long it has to
         # be.
         data: blob(out, va)
+      # Optional family-specific collection parameters.
+      parameters?: extension evidence-parameters
     reply:
       # One per object, in request order.
       results[16]:
@@ -136,6 +142,8 @@ ops:
         length: uint
       # Present when the evidence depends on the MRs.
       mr-generation?: record
+      # Optional family-specific evidence result metadata.
+      details?: extension evidence-details
 
   # The MRs' IDs and descriptions, which do not change; mr-read returns
   # values, which change with every extension and are read from the hardware.

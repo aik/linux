@@ -189,24 +189,29 @@ attestation_challenge_length_supported(const struct attestation_evidence_support
 	return false;
 }
 
-/* A challenge goes with signed objects only, and has to suit each. */
+/* A challenge must suit every nonce-bearing object and be omitted otherwise. */
 static int attestation_evidence_challenge_check(const struct attestation_evidence_request *decoded)
 {
-	bool signed_named = false;
+	bool challenge_required = false;
 	size_t index;
 
 	for (index = 0; index < decoded->objects_count; index++) {
 		const struct attestation_evidence_supported_object *object =
 			decoded->objects[index].supported_object;
 
-		if (object->evidence_class != ATTESTATION_EVIDENCE_SIGNED)
+		if (!object->challenge_lengths_count)
 			continue;
-		signed_named = true;
+
+		challenge_required = true;
 		if (!decoded->challenge ||
 		    !attestation_challenge_length_supported(object, decoded->challenge_length))
 			return -EINVAL;
 	}
-	return !signed_named && decoded->challenge ? -EINVAL : 0;
+
+	if (!challenge_required && decoded->challenge)
+		return -EINVAL;
+
+	return 0;
 }
 
 static int attestation_evidence_request_decode(struct attestation_dev *att, struct ctlv_op_ctx *ctx,
@@ -267,6 +272,7 @@ int ctlv_attestation_evidence_get_action(struct ctlv *ctlv, struct ctlv_op_ctx *
 {
 	struct attestation_evidence_object_request *objects = NULL;
 	struct attestation_evidence_request decoded = {};
+	struct ctlv_cursor parameters, details;
 	struct attestation_evidence_result result = {};
 	struct attestation_dev *att = attestation_from_ctlv(ctlv);
 	bool mr_dependent = false;
@@ -277,6 +283,15 @@ int ctlv_attestation_evidence_get_action(struct ctlv *ctlv, struct ctlv_op_ctx *
 	ret = attestation_evidence_request_decode(att, ctx, request, &decoded, &objects);
 	if (ret)
 		goto out;
+
+	if (ctlv_attestation_evidence_get_parameters_present(request)) {
+		ctlv_attestation_evidence_get_parameters_get(&parameters, request);
+		ret = ctlv_ext_request(ctx, &parameters);
+		if (ret)
+			goto out;
+
+		decoded.parameters = &parameters;
+	}
 
 	result.objects = kcalloc(decoded.objects_count, sizeof(*result.objects), GFP_KERNEL);
 	if (!result.objects) {
@@ -317,6 +332,19 @@ int ctlv_attestation_evidence_get_action(struct ctlv *ctlv, struct ctlv_op_ctx *
 		ret = -EMSGSIZE;
 		goto out;
 	}
+
+	if (result.has_details) {
+		if (!ctlv_attestation_evidence_get_details_start(reply, &details)) {
+			ret = -EMSGSIZE;
+			goto out;
+		}
+
+		ret = ctlv_ext_fill(ctx, request, &details);
+		ctlv_record_end(&details);
+		if (ret)
+			goto out;
+	}
+
 	for (index = 0; index < decoded.objects_count; index++)
 		if (!attestation_evidence_result_put(reply, decoded.objects[index].supported_object,
 						     &result.objects[index])) {

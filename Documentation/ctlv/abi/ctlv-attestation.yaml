@@ -10,7 +10,7 @@
 # is an ABI break, whatever the file says afterwards.
 family: {name: ctlv-attestation, id: 1, inherits: ctlv}
 enums:
-  evidence-class: {signed: 1, event-log: 2}
+  evidence-class: {signed: 1, event-log: 2, bundle: 3}
   evidence-format: {ccel: 1}
   hash-algo: {$header: linux/hash_info.h, $enum: hash_algo,
               $end: HASH_ALGO__LAST}
@@ -88,6 +88,7 @@ records:
       challenge: {number: 1, type: binary, min-length: 1, max-length: 4K,
                   optional: true}
       objects: {number: 2, record: evidence-get objects, max-occurrences: 16}
+      parameters: {number: 3, extension: evidence-parameters, optional: true}
   evidence-get objects:
     id: 0x80021000
     fields:
@@ -97,6 +98,7 @@ records:
     id: 0xc0020000
     fields:
       results: {number: 1, record: evidence-get results, max-occurrences: 16}
+      details: {number: 2, extension: evidence-details, optional: true}
     members: ['record mr-generation?']
   evidence-get results:
     id: 0xc0021000
@@ -132,7 +134,7 @@ records:
   mr-extend reply:
     id: 0xc0050000
     members: [record mr-generation]
-extensions: {device-info: 1}
+extensions: {device-info: 1, evidence-parameters: 2, evidence-details: 3}
 enum-extensions: {evidence-vendor-format: 1}
 ops:
   device-get: {id: 1, type: action, fd-access: read,

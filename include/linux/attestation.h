@@ -21,6 +21,7 @@ struct ctlv_family;
 enum attestation_evidence_class {
 	ATTESTATION_EVIDENCE_SIGNED = CTLV_ATTESTATION_EVIDENCE_CLASS_SIGNED,
 	ATTESTATION_EVIDENCE_EVENT_LOG = CTLV_ATTESTATION_EVIDENCE_CLASS_EVENT_LOG,
+	ATTESTATION_EVIDENCE_BUNDLE = CTLV_ATTESTATION_EVIDENCE_CLASS_BUNDLE,
 };
 
 /**
@@ -90,8 +91,8 @@ struct attestation_evidence_challenge_length {
  * @evidence_class: what the object is
  * @formats: the layouts it may have, at most four of each kind
  * @formats_count: number of formats
- * @challenge_lengths: a signed object's challenge lengths, ascending and
- *	disjoint; none for any other object
+ * @challenge_lengths: a signed object's or nonce-bearing bundle's challenge
+ *	lengths, ascending and disjoint; none for other objects
  * @challenge_lengths_count: number of challenge lengths, at most 8
  * @max_length: longest the object gets, in bytes
  * @binds_mrs: the object covers MR values, as they are or by a digest, so
@@ -131,13 +132,15 @@ struct attestation_evidence_object_request {
 
 /**
  * struct attestation_evidence_request - Validated evidence request.
- * @challenge: challenge bytes, of a length every signed object requested
- *	takes, or NULL where the request names no signed object
+ * @challenge: challenge bytes, of a length every nonce-bearing object
+ *	requested takes, or NULL when none needs a challenge
  * @challenge_length: challenge length, 0 without a challenge
+ * @parameters: family-specific validated CTLV request, or NULL
  * @objects: requested output objects
  * @objects_count: number of objects
  */
 struct attestation_evidence_request {
+	const struct ctlv_cursor *parameters;
 	const u8 *challenge;
 	size_t challenge_length;
 	const struct attestation_evidence_object_request *objects;
@@ -157,9 +160,11 @@ struct attestation_evidence_object_result {
 /**
  * struct attestation_evidence_result - Provider evidence result.
  * @objects: one for every requested object, in request order
+ * @has_details: emit the family-specific evidence-details reply extension
  */
 struct attestation_evidence_result {
 	struct attestation_evidence_object_result *objects;
+	bool has_details;
 };
 
 /**

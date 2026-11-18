@@ -18,6 +18,8 @@
 
 /* Extension points, as a descendant's fill names one. */
 #define CTLV_ATTESTATION_EXT_DEVICE_INFO 1
+#define CTLV_ATTESTATION_EXT_EVIDENCE_PARAMETERS 2
+#define CTLV_ATTESTATION_EXT_EVIDENCE_DETAILS 3
 
 /* Enum extension points, numbered apart from the others. */
 #define CTLV_ATTESTATION_ENUM_EXT_EVIDENCE_VENDOR_FORMAT 1
@@ -73,14 +75,19 @@ CTLV_IN_REF(ctlv_attestation_evidence_get_objects_data,
 CTLV_IN_HAS(ctlv_attestation_evidence_get_objects_data)
 CTLV_IN_BLOB(ctlv_attestation_evidence_get_objects_data)
 /*
- * Bound into each signed object named: pass a verifier's nonce, or a hash binding one to your
- * context, never data a peer chose. Present exactly when a signed object is named, and of a length
- * each of them takes.
+ * Bound into each signed object or nonce-bearing bundle named. Pass a verifier's nonce or a hash
+ * binding one to your context, never data a peer chose. Present exactly when an object requires it,
+ * with a length every such object accepts.
  */
 CTLV_IN_REF(ctlv_attestation_evidence_get_challenge, CTLV_ATTESTATION_T_EVIDENCE_GET_CHALLENGE,
 	    CTLV_SCHEMA_BINARY)
 CTLV_IN_HAS(ctlv_attestation_evidence_get_challenge)
 CTLV_IN_BINARY(ctlv_attestation_evidence_get_challenge)
+/* Optional family-specific collection parameters. */
+CTLV_IN_REF(ctlv_attestation_evidence_get_parameters, CTLV_ATTESTATION_T_EVIDENCE_GET_PARAMETERS,
+	    CTLV_SCHEMA_RECORD)
+CTLV_IN_HAS(ctlv_attestation_evidence_get_parameters)
+CTLV_IN_RECORD(ctlv_attestation_evidence_get_parameters)
 /* Only this MR; every MR without it. */
 CTLV_IN_REF(ctlv_attestation_mr_get_id, CTLV_ATTESTATION_T_MR_GET_ID, CTLV_SCHEMA_UINT)
 CTLV_IN_HAS(ctlv_attestation_mr_get_id)
@@ -176,6 +183,9 @@ CTLV_PUT_U64(ctlv_attestation_evidence_get_results_vendor_format,
 	     CTLV_ATTESTATION_T_EVIDENCE_GET_RESULTS_VENDOR_FORMAT, CTLV_SCHEMA_ENUM)
 /* The device's MR generation, which each extend bumps. */
 CTLV_PUT_U64(ctlv_attestation_mr_generation, CTLV_ATTESTATION_T_MR_GENERATION, CTLV_SCHEMA_UINT)
+/* Optional family-specific evidence result metadata. */
+CTLV_RECORD_START(ctlv_attestation_evidence_get_details, CTLV_ATTESTATION_T_EVIDENCE_GET_DETAILS,
+		  CTLV_SCHEMA_RECORD)
 /* One per MR, ordered by ID. */
 CTLV_RECORD_START(ctlv_attestation_mr_get_items, CTLV_ATTESTATION_T_MR_GET_ITEMS,
 		  CTLV_SCHEMA_RECORD)

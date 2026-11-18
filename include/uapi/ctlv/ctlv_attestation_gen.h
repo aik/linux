@@ -30,6 +30,11 @@ enum _ctlv_attestation_evidence_class {
 	 * extends, through mr-extend or otherwise, are not in it.
 	 */
 	CTLV_ATTESTATION_EVIDENCE_CLASS_EVENT_LOG = 2,
+	/*
+	 * A typed evidence container. Its format defines required objects and any nonce-bearing
+	 * collection; the container itself need not be signed.
+	 */
+	CTLV_ATTESTATION_EVIDENCE_CLASS_BUNDLE = 3,
 };
 
 /* enum evidence-format */
@@ -159,15 +164,18 @@ enum _ctlv_attestation_mr_caps_bit {
 
 /* evidence-get request */
 /*
- * Bound into each signed object named: pass a verifier's nonce, or a hash binding one to your
- * context, never data a peer chose. Present exactly when a signed object is named, and of a length
- * each of them takes.
+ * Bound into each signed object or nonce-bearing bundle named. Pass a verifier's nonce or a hash
+ * binding one to your context, never data a peer chose. Present exactly when an object requires it,
+ * with a length every such object accepts.
  */
 #define CTLV_ATTESTATION_T_EVIDENCE_GET_CHALLENGE \
 	CTLV_TYPE(CTLV_FAMILY_ATTESTATION, 0x80020000, 1)
 /* The objects to produce, each named once. */
 #define CTLV_ATTESTATION_T_EVIDENCE_GET_OBJECTS \
 	CTLV_TYPE(CTLV_FAMILY_ATTESTATION, 0x80020000, 2)
+/* Optional family-specific collection parameters. */
+#define CTLV_ATTESTATION_T_EVIDENCE_GET_PARAMETERS \
+	CTLV_TYPE(CTLV_FAMILY_ATTESTATION, 0x80020000, 3)
 
 /* evidence-get objects */
 /* The object, by the ID device-get lists. */
@@ -184,6 +192,9 @@ enum _ctlv_attestation_mr_caps_bit {
 /* One per object, in request order. */
 #define CTLV_ATTESTATION_T_EVIDENCE_GET_RESULTS \
 	CTLV_TYPE(CTLV_FAMILY_ATTESTATION, 0xc0020000, 1)
+/* Optional family-specific evidence result metadata. */
+#define CTLV_ATTESTATION_T_EVIDENCE_GET_DETAILS \
+	CTLV_TYPE(CTLV_FAMILY_ATTESTATION, 0xc0020000, 2)
 
 /* evidence-get results */
 /*
