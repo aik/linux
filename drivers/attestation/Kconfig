@@ -13,4 +13,13 @@ menuconfig ATTESTATION
 
 if ATTESTATION
 
+config ATTESTATION_SPDM
+	tristate "SPDM attestation"
+	select CRYPTO_LIB_UTILS
+	help
+	  Transport-independent SPDM connection authentication, certificate
+	  and transcript export, and evidence-bound device acceptance.
+	  A platform attestation driver supplies firmware access and device
+	  activation after userspace accepts the exported evidence.
+
 endif # ATTESTATION
