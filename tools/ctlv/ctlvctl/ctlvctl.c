@@ -21,6 +21,7 @@
 #endif
 
 #include <ctlv.h>
+#include <ctlv/ctlv_attestation_gen.h>
 
 #include "spec.h"
 
@@ -1121,6 +1122,7 @@ struct blob_file {
 	char *path;
 	void *data;
 	__u64 len;
+	__u64 written;
 	/* Where its descriptor starts in the request. */
 	__u64 offset;
 	/* Whether the length is settled, rather than the op's to ask for. */
@@ -1187,10 +1189,59 @@ static bool blobs_grow(struct blob_files *blobs, const struct ctlv_error *error)
 	return false;
 }
 
-/* The device does not say how much it wrote, so a file gets the whole blob. */
-static int blobs_save(const struct blob_files *blobs)
+/* Evidence results correspond one-for-one with the request's output blobs. */
+static int blobs_lengths(struct blob_files *blobs, const struct ctlv_hdr *reply,
+			 __u64 op_id)
+{
+	const struct ctlv_hdr *result = NULL;
+	unsigned int i;
+
+	if (op_id == CTLV_ATTESTATION_OP_EVIDENCE_GET && blobs->count)
+		result = ctlv_hdr_find(reply, CTLV_ATTESTATION_T_EVIDENCE_GET_RESULTS);
+
+	for (i = 0; i < blobs->count; i++) {
+		struct blob_file *blob = &blobs->files[i];
+		const struct ctlv_hdr *length;
+		int ret;
+
+		blob->written = blob->len;
+		if (blob->node->blob_direction == CTLV_BLOB_DIRECTION_INPUT ||
+		    op_id != CTLV_ATTESTATION_OP_EVIDENCE_GET)
+			continue;
+
+		if (!result)
+			return -ENODATA;
+
+		length = ctlv_hdr_find(result, CTLV_ATTESTATION_T_EVIDENCE_GET_RESULTS_LENGTH);
+		if (length)
+			ret = ctlv_get_u64(length, &blob->written);
+		else
+			ret = -ENODATA;
+
+		if (ret)
+			return ret;
+
+		if (blob->written > blob->len)
+			return -EOVERFLOW;
+
+		result = ctlv_hdr_find_next(reply, result, CTLV_ATTESTATION_T_EVIDENCE_GET_RESULTS);
+	}
+
+	if (result)
+		return -EPROTO;
+
+	return 0;
+}
+
+static int blobs_save(struct blob_files *blobs, const struct ctlv_hdr *reply, __u64 op_id)
 {
 	unsigned int i;
+	int ret;
+
+	/* Validate every result before creating or truncating any output file. */
+	ret = blobs_lengths(blobs, reply, op_id);
+	if (ret)
+		return ret;
 
 	for (i = 0; i < blobs->count; i++) {
 		const struct blob_file *blob = &blobs->files[i];
@@ -1202,7 +1253,7 @@ static int blobs_save(const struct blob_files *blobs)
 		file = fopen(blob->path, "we");
 		if (!file)
 			ret = -errno;
-		else if (fwrite(blob->data, 1, blob->len, file) != blob->len)
+		else if (fwrite(blob->data, 1, blob->written, file) != blob->written)
 			ret = errno ? -errno : -EIO;
 		if (file && fclose(file) && !ret)
 			ret = errno ? -errno : -EIO;
@@ -2645,7 +2696,8 @@ static int cmd_run(int argc, char **argv)
 			ctlv_error_str(&error, text, sizeof(text)));
 		goto out_free_request;
 	}
-	ret = blobs_save(&blobs);
+
+	ret = blobs_save(&blobs, ctlv_reply_root(reply), op_id);
 	if (ret)
 		goto out_free_reply;
 
