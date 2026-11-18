@@ -22,6 +22,7 @@
 
 #include <ctlv.h>
 #include <ctlv/ctlv_attestation_gen.h>
+#include <ctlv/ctlv_attestation_spdm_gen.h>
 
 #include "spec.h"
 
@@ -1189,12 +1190,58 @@ static bool blobs_grow(struct blob_files *blobs, const struct ctlv_error *error)
 	return false;
 }
 
+/* spdm-get writes at most one certificate or individual object. */
+static int blobs_certificate_length(struct blob_files *blobs, const struct ctlv_hdr *reply)
+{
+	const struct ctlv_hdr *result, *length;
+	struct blob_file *blob;
+	int ret;
+
+	if (blobs->count != 1)
+		return -EPROTO;
+
+	blob = &blobs->files[0];
+	if (blob->node->blob_direction != CTLV_BLOB_DIRECTION_OUTPUT)
+		return -EPROTO;
+
+	result = ctlv_hdr_find(reply, CTLV_ATTESTATION_SPDM_T_SPDM_GET_OBJECT_RESULT);
+	if (result) {
+		length = ctlv_hdr_find(result,
+				       CTLV_ATTESTATION_SPDM_T_SPDM_GET_OBJECT_RESULT_LENGTH);
+	} else {
+		result = ctlv_hdr_find(reply, CTLV_ATTESTATION_SPDM_T_SPDM_GET_CERTIFICATE_RESULT);
+		if (result)
+			length = ctlv_hdr_find(
+				result, CTLV_ATTESTATION_SPDM_T_SPDM_GET_CERTIFICATE_RESULT_LENGTH);
+		else
+			length = NULL;
+	}
+
+	if (!result)
+		return -ENODATA;
+
+	if (!length)
+		return -ENODATA;
+
+	ret = ctlv_get_u64(length, &blob->written);
+	if (ret)
+		return ret;
+
+	if (blob->written > blob->len)
+		return -EOVERFLOW;
+
+	return 0;
+}
+
 /* Evidence results correspond one-for-one with the request's output blobs. */
 static int blobs_lengths(struct blob_files *blobs, const struct ctlv_hdr *reply,
 			 __u64 op_id)
 {
 	const struct ctlv_hdr *result = NULL;
 	unsigned int i;
+
+	if (op_id == CTLV_ATTESTATION_SPDM_OP_SPDM_GET && blobs->count)
+		return blobs_certificate_length(blobs, reply);
 
 	if (op_id == CTLV_ATTESTATION_OP_EVIDENCE_GET && blobs->count)
 		result = ctlv_hdr_find(reply, CTLV_ATTESTATION_T_EVIDENCE_GET_RESULTS);

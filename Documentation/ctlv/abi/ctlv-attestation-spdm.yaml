@@ -1,0 +1,130 @@
+# SPDX-License-Identifier: ((GPL-2.0 WITH Linux-syscall-note) OR BSD-3-Clause)
+%YAML 1.2
+---
+# Checked-in ABI snapshot of the ctlv-attestation-spdm family, from
+# Documentation/ctlv/specs/ctlv-attestation-spdm.yaml, written by
+# "make -C tools/ctlv regen".
+#
+# Updating the file is how a UAPI change gets reviewed; an update that
+# removes or renumbers anything, narrows a bound, or makes a member required
+# is an ABI break, whatever the file says afterwards.
+family: {name: ctlv-attestation-spdm, id: 3, inherits: ctlv-attestation}
+enums:
+  evidence-vendor-format: {cert-chain-der: 1, vca: 2, transcript: 3,
+                           spdm-bundle: 4, measurements: 5, interface-report: 6,
+                           cca-binding: 7, nonce: 8}
+  spdm-status: {prepared: 1, authenticated: 2, accepted: 3, failed: 4,
+                discovered: 5}
+records:
+  device-info:
+    id: 0x00010000
+    fields:
+      supported-slots: {number: 1, type: uint, max: u8-max}
+      pre-auth-discovery: {number: 2, type: uint, max: 1}
+      role: {number: 3, type: uint, max: 2, optional: true}
+      bundle-version: {number: 4, type: uint, optional: true}
+      supported-objects: {number: 5, type: uint, max: 8191, optional: true}
+  spdm-state:
+    id: 0x00020000
+    fields:
+      device-generation: {number: 1, type: uint}
+      state: {number: 2, enum: spdm-status}
+      selected-slot: {number: 3, type: uint, max: 7, optional: true}
+      available-objects: {number: 4, type: uint, max: 8191, optional: true}
+      populated-slots: {number: 5, type: uint, max: u8-max, optional: true}
+      slots: {number: 6, record: spdm-state.slots, max-occurrences: 8,
+              optional: true}
+  spdm-state.slots:
+    id: 0x00021000
+    fields:
+      id: {number: 1, type: uint, max: 7}
+      digest: {number: 2, type: binary, min-length: 1, max-length: 64}
+      key-pair-id: {number: 3, type: uint, max: u8-max, optional: true}
+      certificate-info: {number: 4, type: uint, max: u8-max, optional: true}
+      key-usage: {number: 5, type: uint, max: u16-max, optional: true}
+  evidence-parameters:
+    id: 0x00030000
+    fields:
+      device-generation: {number: 1, type: uint}
+      slot: {number: 2, type: uint, max: 7, optional: true}
+      public-key-digest: {number: 3, type: binary, min-length: 32,
+                          max-length: 64, optional: true}
+  evidence-details:
+    id: 0x00040000
+    fields:
+      device-generation: {number: 1, type: uint}
+      receipt: {number: 2, type: binary, length: 32, optional: true}
+  spdm-start request:
+    id: 0x80010000
+  spdm-start reply:
+    id: 0xc0010000
+    fields:
+      spdm: {number: 1, record: spdm-state}
+  spdm-get request:
+    id: 0x80020000
+    fields:
+      certificate: {number: 1, record: spdm-get certificate, optional: true}
+      object: {number: 2, record: spdm-get object, optional: true}
+  spdm-get certificate:
+    id: 0x80021000
+    fields:
+      device-generation: {number: 1, type: uint}
+      slot: {number: 2, type: uint, max: 7}
+      data: {number: 3, blob: output, backings: [va], max-length: u32-max}
+  spdm-get object:
+    id: 0x80022000
+    fields:
+      device-generation: {number: 1, type: uint}
+      id: {number: 2, type: uint, max: 12}
+      data: {number: 3, blob: output, backings: [va], max-length: u32-max}
+      slot: {number: 4, type: uint, max: 7, optional: true}
+      nonce: {number: 5, type: binary, length: 32, optional: true}
+      raw-measurements: {number: 6, type: uint, max: 1, optional: true}
+  spdm-get reply:
+    id: 0xc0020000
+    fields:
+      spdm: {number: 1, record: spdm-state}
+      certificate-result: {number: 2, record: spdm-get certificate-result,
+                           optional: true}
+      object-result: {number: 3, record: spdm-get object-result, optional: true}
+  spdm-get certificate-result:
+    id: 0xc0021000
+    fields:
+      slot: {number: 1, type: uint, max: 7}
+      vendor-format: {number: 2, enum: evidence-vendor-format}
+      length: {number: 3, type: uint}
+  spdm-get object-result:
+    id: 0xc0022000
+    fields:
+      id: {number: 1, type: uint, max: 12}
+      vendor-format: {number: 2, enum: evidence-vendor-format}
+      length: {number: 3, type: uint}
+  spdm-authenticate request:
+    id: 0x80030000
+    fields:
+      device-generation: {number: 1, type: uint}
+      slot: {number: 2, type: uint, max: 7}
+  spdm-authenticate reply:
+    id: 0xc0030000
+    fields:
+      spdm: {number: 1, record: spdm-state}
+  evidence-accept request:
+    id: 0x80040000
+    fields:
+      device-generation: {number: 1, type: uint}
+      receipt: {number: 2, type: binary, length: 32}
+  evidence-accept reply:
+    id: 0xc0040000
+    fields:
+      spdm: {number: 1, record: spdm-state}
+fills: {device-info: device-info, evidence-parameters: evidence-parameters,
+        evidence-details: evidence-details}
+ops:
+  spdm-start: {id: 1, type: action, request: spdm-start request,
+               reply: spdm-start reply}
+  spdm-get: {id: 2, type: action, fd-access: read, request: spdm-get request,
+             reply: spdm-get reply}
+  spdm-authenticate: {id: 3, type: action, request: spdm-authenticate request,
+                      reply: spdm-authenticate reply}
+  evidence-accept: {id: 4, type: action, request: evidence-accept request,
+                    reply: evidence-accept reply}

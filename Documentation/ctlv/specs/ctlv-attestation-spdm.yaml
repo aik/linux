@@ -1,0 +1,197 @@
+# SPDX-License-Identifier: ((GPL-2.0 WITH Linux-syscall-note) OR BSD-3-Clause)
+%YAML 1.2
+---
+# Transport-independent host and guest SPDM control. Authentication establishes
+# the
+# firmware-managed session; acceptance separately permits native device use.
+family: ctlv-attestation-spdm
+inherits: ctlv-attestation
+
+enums:
+  # Fills the common evidence-vendor-format extension.
+  evidence-vendor-format:
+    # Concatenated DER certificates, root first, without the SPDM wrapper.
+    - cert-chain-der
+    # Captured Version/Capabilities/Algorithms messages in exchange order.
+    # Partial transcript: no KEY_EXCHANGE or FINISH is implied by this format.
+    - vca
+    # Ordered complete SPDM messages. Each entry is a little-endian u32 byte
+    # length, a u8 direction (0 request, 1 response), three zero reserved bytes,
+    # then that many SPDM message bytes, with no inter-entry padding. The
+    # length excludes this eight-byte header and transport framing. This format
+    # alone does not assert that all signature inputs have been captured.
+    - transcript
+    # Common versioned SPDM bundle, defined in linux/attestation_spdm.h.
+    - spdm-bundle
+    # Canonical GET_MEASUREMENTS request followed by its response.
+    # Verifiers must check signatures and nonce binding before acceptance.
+    - measurements
+    # Canonical TDISP interface report bytes.
+    - interface-report
+    # Trusted CCA RSI device binding, version 1.
+    - cca-binding
+    # Raw caller nonce, whose binding is checked against signed measurements.
+    - nonce
+  # Native connection lifecycle, independently of the device trust policy.
+  spdm-status:
+    # Context exists; no authenticated connection yet.
+    - prepared
+    # Firmware authenticated the selected identity; device use remains disabled.
+    - authenticated
+    # Userspace accepted the evidence and native device use is enabled.
+    - accepted
+    # A native transition failed; restart if the backend can safely reset.
+    - failed
+    # Discovery completed; firmware is paused before session authentication.
+    - discovered
+
+records:
+  # Fixed provider capabilities.
+  device-info:
+    # Bit N says the provider supports certificate slot address N. Fixed.
+    supported-slots: uint(..255)
+    # Whether certificate discovery before authentication is supported.
+    pre-auth-discovery: uint(..1)
+    # 0 host authentication, 1 guest device attestation, 2 VMM object service.
+    role?: uint(..2)
+    # Container contract revision; sections can extend without changing CTLV.
+    bundle-version?: uint
+    # Fixed individual-object addresses supported by this provider.
+    supported-objects?: uint(..8191)
+  # SPDM metadata and its device generation. No field implies a trust-policy
+  # verdict.
+  spdm-state:
+    # Changes with each connection-changing operation, including failures.
+    device-generation: uint
+    # Whether native authentication and device activation have completed.
+    state: spdm-status
+    # Authenticated identity, or the VDEVICE's PDEV-selected identity.
+    selected-slot?: uint(..7)
+    # Bit N says captured object N is readable. Discovery captures before
+    # authentication are explicitly unbound. Zero is valid.
+    available-objects?: uint(..8191)
+    # Absent means unknown; a present zero means discovery found no slots.
+    populated-slots?: uint(..255)
+    # One per populated slot, when discovery information is available.
+    slots[8]?:
+      # Certificate slot address, independently of request ordering.
+      id: uint(..7)
+      # Certificate chain digest from DIGESTS, using the negotiated SPDM base
+      # hash.
+      digest: binary(1..64)
+      # The following three fields are present together only when DIGESTS
+      # returned multi-key information. They are absent for single-key 1.2.
+      key-pair-id?: uint(..255)
+      # CertificateInfo from DIGESTS.
+      certificate-info?: uint(..255)
+      # KeyUsageMask from DIGESTS; bit 0 permits KEY_EXCHANGE use.
+      key-usage?: uint(..65535)
+
+  # Fills the common evidence-parameters extension. Each evidence-get refreshes
+  # all evidence for the role; retries can execute firmware again.
+  evidence-parameters:
+    # Connection or lock generation this collection belongs to.
+    device-generation: uint
+    # Guest measurement-signing slot; host must omit it.
+    slot?: uint(..7)
+    # Selected public-key digest, when supported by the backend.
+    public-key-digest?: binary(32..64)
+
+  # Fills the common evidence-details reply extension after bundle delivery.
+  evidence-details:
+    # Connection or lock generation of the delivered bundle.
+    device-generation: uint
+    # Present only when this bundle can be accepted for device activation.
+    receipt?: binary(32)
+
+ops:
+  # Starts a native attempt and discovery where supported, regardless of
+  # version.
+  # Initial start may be a no-op. A discovery-capable backend pauses before
+  # KEY_EXCHANGE. Repeat resets the old attempt and invalidates its generation
+  # and receipt. EBUSY preserves the attempt when native reset is unsafe; use
+  # native disconnect. CCA requires this after any acceptance attempt.
+  spdm-start:
+    type: action
+    fd-access: read-write
+    reply:
+      # Current SPDM state.
+      spdm: record spdm-state
+  # Cached state and optional certificate chain. Candidate chains/transcript
+  # are unbound until authentication. Only VMM measurement/report object reads
+  # perform native refresh; host/guest endpoint reads use their current cache.
+  spdm-get:
+    type: action
+    fd-access: read
+    request:
+      # Omit for metadata only. One captured chain, without an acceptance
+      # receipt.
+      certificate?:
+        # Reject a request from another connection attempt with ESTALE.
+        device-generation: uint
+        # Certificate slot to read, independently of the selected session slot.
+        slot: uint(..7)
+        # Output buffer for the captured chain, with no SPDM wrapper.
+        data: blob(out, va)
+      # Read one existing object. Mutually exclusive with certificate.
+      # Host/guest endpoints read their current evidence cache. On a VMM
+      # VDEVICE endpoint, measurement/report reads refresh the requested object.
+      object?:
+        # Reject lookups from an old connection or lock.
+        device-generation: uint
+        # 0..7 certificates, 8 transcript, 9 measurements, 10 report,
+        # 11 trusted native bindings, 12 caller nonce.
+        id: uint(..12)
+        # Output buffer; only the reported length is part of the object.
+        data: blob(out, va)
+        # VMM measurement reads only; default is the PDEV-selected identity.
+        slot?: uint(..7)
+        # VMM measurement reads require the guest's 32-byte nonce.
+        nonce?: binary(32)
+        # VMM measurements only: 0 hashes (default), 1 raw values.
+        raw-measurements?: uint(..1)
+    reply:
+      # Current SPDM state.
+      spdm: record spdm-state
+      # Present when a certificate was requested and copied successfully.
+      certificate-result?:
+        # Slot whose captured chain was copied.
+        slot: uint(..7)
+        # Certificate chain layout, currently cert-chain-der.
+        vendor-format: evidence-vendor-format
+        # Bytes copied, not the allocated capacity.
+        length: uint
+      # Present only for an object request. Never issues an acceptance receipt.
+      object-result?:
+        # Requested individual object address.
+        id: uint(..12)
+        # Canonical payload format.
+        vendor-format: evidence-vendor-format
+        # Bytes copied.
+        length: uint
+  # Establish an authenticated session with the selected certificate slot.
+  spdm-authenticate:
+    type: action
+    fd-access: read-write
+    request:
+      # Generation previously returned by spdm-get or spdm-start.
+      device-generation: uint
+      # Certificate slot used for this connection.
+      slot: uint(..7)
+    reply:
+      # Updated SPDM state.
+      spdm: record spdm-state
+  # Receipt comes from successful delivery of the complete evidence bundle. It
+  # is invalidated by any connection change.
+  evidence-accept:
+    type: action
+    fd-access: read-write
+    request:
+      # Generation returned with the evidence receipt.
+      device-generation: uint
+      # Receipt returned by evidence-get for the complete immutable bundle.
+      receipt: binary(32)
+    reply:
+      # Updated SPDM state.
+      spdm: record spdm-state
+
