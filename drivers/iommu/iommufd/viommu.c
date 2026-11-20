@@ -4,6 +4,7 @@
 #include <linux/bits.h>
 #include <linux/file.h>
 #include <linux/cleanup.h>
+#include <linux/string.h>
 #include <linux/tsm.h>
 #include <linux/uaccess.h>
 
@@ -222,6 +223,50 @@ static int iommufd_vdevice_set_tdisp_state(struct iommufd_vdevice *vdev,
 	return iommufd_ucmd_respond(ucmd, sizeof(*cmd));
 }
 
+static int iommufd_vdevice_attestation_fd(struct iommufd_vdevice *vdev,
+					  struct iommufd_ucmd *ucmd)
+{
+	struct iommu_vdevice_op *cmd = ucmd->cmd;
+	struct iommu_vdevice_attestation_fd response = {};
+	struct file *file;
+	int fd, ret;
+
+	if (!vdev->ops || !vdev->ops->attestation_file)
+		return -EOPNOTSUPP;
+
+	if (cmd->req_len || cmd->req_uptr || cmd->resp_len < sizeof(response))
+		return -EINVAL;
+
+	fd = get_unused_fd_flags(O_CLOEXEC);
+	if (fd < 0)
+		return fd;
+
+	file = vdev->ops->attestation_file(vdev);
+	if (IS_ERR(file)) {
+		ret = PTR_ERR(file);
+		goto out_fd;
+	}
+
+	response.fd = fd;
+	if (copy_to_user(u64_to_user_ptr(cmd->resp_uptr), &response, sizeof(response))) {
+		ret = -EFAULT;
+		goto out_file;
+	}
+
+	cmd->resp_len = sizeof(response);
+	ret = iommufd_ucmd_respond(ucmd, sizeof(*cmd));
+	if (ret)
+		goto out_file;
+
+	fd_install(fd, file);
+	return 0;
+out_file:
+	fput(file);
+out_fd:
+	put_unused_fd(fd);
+	return ret;
+}
+
 int iommufd_vdevice_op_ioctl(struct iommufd_ucmd *ucmd)
 {
 	struct iommu_vdevice_op *cmd = ucmd->cmd;
@@ -246,6 +291,9 @@ int iommufd_vdevice_op_ioctl(struct iommufd_ucmd *ucmd)
 	}
 
 	switch (cmd->op) {
+	case IOMMU_VDEVICE_OP_GET_ATTESTATION_FD:
+		ret = iommufd_vdevice_attestation_fd(vdev, ucmd);
+		break;
 	case IOMMU_VDEVICE_OP_SET_TDISP_STATE:
 		ret = iommufd_vdevice_set_tdisp_state(vdev, ucmd);
 		break;

@@ -1439,15 +1439,34 @@ struct iommu_vdevice_op_set_tdisp_state_resp {
 };
 
 /**
+ * struct iommu_vdevice_attestation_fd - GET_ATTESTATION_FD response
+ * @fd: New read/write CTLV file descriptor, with close-on-exec set
+ * @reserved: Zero
+ *
+ * The FD is scoped to this vDEVICE. It does not retain its native resources:
+ * destroying the vDEVICE drains operations and subsequent CTLV ioctls return
+ * -ENODEV. Multiple FDs share collection state and snapshot IDs.
+ */
+struct iommu_vdevice_attestation_fd {
+	__s32 fd;
+	__u32 reserved;
+};
+
+/**
  * enum iommu_vdevice_ops - vDEVICE operations
  * @IOMMU_VDEVICE_OP_SET_TDISP_STATE: Change TDISP state using
  *                                 struct iommu_vdevice_op_set_tdisp_state.
+ * @IOMMU_VDEVICE_OP_GET_ATTESTATION_FD: Return a CTLV endpoint FD in
+ *                                    struct iommu_vdevice_attestation_fd.
+ *                                    req_len and req_uptr must be zero.
  *
  * Further operations may be added. Unknown operations and operations not
  * supported by the vDEVICE return -EOPNOTSUPP.
  */
 enum iommu_vdevice_ops {
 	IOMMU_VDEVICE_OP_SET_TDISP_STATE = 0,
+	/* Values 1..3 were used by superseded development object operations. */
+	IOMMU_VDEVICE_OP_GET_ATTESTATION_FD = 4,
 };
 
 /**

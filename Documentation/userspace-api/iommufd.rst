@@ -385,3 +385,19 @@ type1. New features on the radar include:
  - Dirty page tracking in the IOMMU
  - Runtime Increase/Decrease of IOPTE size
  - PRI support with faults resolved in userspace
+
+VDEVICE attestation files
+========================
+
+``IOMMU_VDEVICE_OP_GET_ATTESTATION_FD`` returns a VDEVICE-scoped CTLV file in
+``struct iommu_vdevice_attestation_fd``. Its request is empty and its response
+capacity must cover that structure. The ioctl installs the descriptor only
+after both the operation response and outer ioctl response are copied
+successfully. The descriptor is read/write and has close-on-exec set.
+
+The CCA backend uses this file for VMM certificate, VCA, measurement and
+interface-report requests. TDISP transitions remain on
+``IOMMU_VDEVICE_OP_SET_TDISP_STATE``. Keeping the CTLV file open does not keep
+the VDEVICE or its VM alive: VDEVICE destruction revokes it and later CTLV
+ioctls return ``ENODEV``. See :doc:`attestation-spdm` for the object collection
+and snapshot protocol.
