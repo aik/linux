@@ -268,3 +268,13 @@ dropping the allocation.
 
 For the userspace operations and provider workflows, see
 :doc:`../userspace-api/attestation-spdm`.
+
+Anonymous attestation files
+---------------------------
+
+``attestation_register_anonymous()`` registers an attestation device without a
+class device node or parent-device lookup. The provider obtains files with
+``attestation_file_create()`` and installs them only after successfully
+returning the FD number. Multiple attestation devices can share a physical
+parent, and multiple files can refer to one attestation device. The interface
+returning the FD checks access to the provider device.
