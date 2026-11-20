@@ -177,12 +177,16 @@ struct iommufd_vdevice {
  *                   transition is safe. On success to LOCKED or RUN, @tdi_id
  *                   is set to the ID the TSM assigned to the TDI (left as is
  *                   otherwise). NULL if unsupported.
+ * @attestation_file: Open a revocable CTLV file for this vDEVICE. Return a
+ *                    file reference or an error pointer. The caller installs
+ *                    or drops it. It must not pin the vDEVICE or its VM.
  *
  * Drivers may set iommufd_vdevice::ops in vdevice_init() to a static operations
  * table and set supported_ops to the corresponding IOMMU_VDEVICE_OP_* bits.
  * Leave ops NULL and supported_ops zero if no operations are supported.
  */
 struct iommufd_vdevice_ops {
+	struct file *(*attestation_file)(struct iommufd_vdevice *vdev);
 	int (*set_tdisp_state)(struct iommufd_vdevice *vdev,
 			       enum iommu_vdevice_tdisp_state state, u64 *tdi_id);
 };
