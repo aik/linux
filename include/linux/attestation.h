@@ -205,6 +205,7 @@ struct attestation_dev {
 	struct ctlv ctlv;
 	const struct attestation_provider *provider;
 	unsigned int index;
+	bool anonymous;
 
 	/* Mutable instance and MR state. */
 	struct mutex lock;
@@ -240,6 +241,8 @@ struct attestation_dev *_attestation_alloc(struct device *parent,
 				    offsetof(type, member)))
 
 int attestation_register(struct attestation_dev *att);
+int attestation_register_anonymous(struct attestation_dev *att);
+struct file *attestation_file_create(struct attestation_dev *att);
 void attestation_unregister(struct attestation_dev *att);
 void attestation_put(struct attestation_dev *att);
 

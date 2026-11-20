@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 #include <crypto/hash_info.h>
+#include <linux/anon_inodes.h>
+#include <linux/fs.h>
+#include <linux/file.h>
 #include <linux/bitmap.h>
 #include <linux/cleanup.h>
 #include <linux/ctlv.h>
@@ -168,7 +171,7 @@ static bool attestation_parent_exists(struct device *parent)
 	unsigned long index;
 
 	xa_for_each(&attestation_instances, index, att)
-		if (att->node.dev.parent == parent)
+		if (!att->anonymous && att->node.dev.parent == parent)
 			return true;
 	return false;
 }
@@ -188,7 +191,7 @@ static int attestation_registry_insert(struct attestation_dev *att)
 		return ret;
 
 	xa_lock(&attestation_instances);
-	if (attestation_parent_exists(att->node.dev.parent)) {
+	if (!att->anonymous && attestation_parent_exists(att->node.dev.parent)) {
 		__xa_erase(&attestation_instances, index);
 		ret = -EEXIST;
 	} else {
@@ -429,13 +432,7 @@ struct attestation_dev *_attestation_alloc(struct device *parent,
 }
 EXPORT_SYMBOL_NS_GPL(_attestation_alloc, "ATTESTATION");
 
-/**
- * attestation_register - Make an allocated device reachable.
- * @att: device from attestation_alloc()
- *
- * Return: 0, or a negative errno with @att still to be put.
- */
-int attestation_register(struct attestation_dev *att)
+static int attestation_register_endpoint(struct attestation_dev *att)
 {
 	int ret;
 
@@ -446,6 +443,9 @@ int attestation_register(struct attestation_dev *att)
 	xa_lock(&attestation_instances);
 	__xa_set_mark(&attestation_instances, att->index, ATTESTATION_REGISTERED);
 	xa_unlock(&attestation_instances);
+
+	if (att->anonymous)
+		return 0;
 
 	ret = ctlv_device_add(&att->node);
 	if (ret)
@@ -458,7 +458,93 @@ err_withdraw:
 	attestation_registry_remove(att);
 	return ret;
 }
+
+/**
+ * attestation_register - Make an allocated device reachable.
+ * @att: device from attestation_alloc()
+ *
+ * Return: 0, or a negative errno with @att still to be put.
+ */
+int attestation_register(struct attestation_dev *att)
+{
+	return attestation_register_endpoint(att);
+}
 EXPORT_SYMBOL_NS_GPL(attestation_register, "ATTESTATION");
+
+/**
+ * attestation_register_anonymous - Publish an endpoint accessible only by FD.
+ * @att: allocated device, not previously registered
+ *
+ * Multiple endpoints may belong to the same physical device. No class node or
+ * parent-device lookup exposes them. Their native owner controls FD export.
+ *
+ * Return: zero on success or a negative errno.
+ */
+int attestation_register_anonymous(struct attestation_dev *att)
+{
+	att->anonymous = true;
+	/* An unadded device does not acquire a reference to its parent. */
+	att->node.dev.parent = NULL;
+	return attestation_register_endpoint(att);
+}
+EXPORT_SYMBOL_NS_GPL(attestation_register_anonymous, "ATTESTATION");
+
+static long attestation_file_ioctl(struct file *file, unsigned int cmd,
+				   unsigned long arg)
+{
+	return ctlv_file_ioctl(file->private_data, cmd, arg);
+}
+
+static int attestation_file_release(struct inode *inode, struct file *file)
+{
+	if (file->private_data)
+		ctlv_file_close(file->private_data);
+
+	return 0;
+}
+
+/* Pin the module implementing the backing device's release, not its provider. */
+static const struct file_operations attestation_file_operations = {
+	.owner = THIS_MODULE,
+	.unlocked_ioctl = attestation_file_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
+	.release = attestation_file_release,
+};
+
+/**
+ * attestation_file_create - Open a file for an anonymous endpoint.
+ * @att: endpoint kept alive by its native owner throughout this call
+ *
+ * The caller installs the returned file or drops it with fput(). Unregister
+ * drains its operations; keeping a file open does not retain native resources.
+ *
+ * Return: a file or an error pointer.
+ */
+struct file *attestation_file_create(struct attestation_dev *att)
+{
+	struct ctlv_file *cfile;
+	struct file *file;
+
+	if (!att->anonymous)
+		return ERR_PTR(-EINVAL);
+
+	file = anon_inode_getfile("attestation", &attestation_file_operations,
+				  NULL, O_RDWR);
+	if (IS_ERR(file))
+		return file;
+
+	cfile = ctlv_file_open(&att->ctlv, file);
+	if (IS_ERR(cfile)) {
+		/* release() must not see an unopened CTLV file. */
+		file->private_data = NULL;
+		fput(file);
+		return ERR_CAST(cfile);
+	}
+
+	file->private_data = cfile;
+	return file;
+}
+EXPORT_SYMBOL_NS_GPL(attestation_file_create, "ATTESTATION");
 
 /**
  * attestation_unregister - Cut a registered device off from every caller.
@@ -470,7 +556,9 @@ EXPORT_SYMBOL_NS_GPL(attestation_register, "ATTESTATION");
 void attestation_unregister(struct attestation_dev *att)
 {
 	/* No new opens, and no node to open. */
-	ctlv_device_del(&att->node);
+	if (!att->anonymous)
+		ctlv_device_del(&att->node);
+
 	attestation_withdraw(att);
 	ctlv_unpublish(&att->ctlv);
 	attestation_registry_remove(att);
