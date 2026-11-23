@@ -209,6 +209,13 @@ static struct pci_tsm *tio_pf0_probe(struct pci_dev *pdev, struct tsm_dev *tsmde
 	if (!dsm)
 		return NULL;
 
+	dsm->tsm.doe_mb = pci_find_doe_mailbox(pdev, PCI_VENDOR_ID_PCI_SIG,
+					       PCI_DOE_FEATURE_CMA);
+	if (!dsm->tsm.doe_mb) {
+		pci_warn(pdev, "TSM init failure, no CMA mailbox\n");
+		return NULL;
+	}
+
 	rc = pci_tsm_pf0_constructor(pdev, &dsm->tsm, tsmdev);
 	if (rc)
 		return NULL;
