@@ -902,6 +902,21 @@ static void __pci_tsm_destroy(struct pci_dev *pdev, struct tsm_dev *tsm_dev)
 	}
 }
 
+static void pci_tsm_prepare_remove(struct pci_dev *pdev)
+{
+	struct pci_tsm_pf0 *pf0 = to_pci_tsm_pf0(pdev->tsm);
+	const struct pci_tsm_ops *ops = pdev->tsm->tsm_dev->pci_ops;
+
+	lockdep_assert_held_write(&pci_tsm_rwsem);
+	guard(mutex)(&pf0->lock);
+	if (pf0->removing)
+		return;
+
+	pf0->removing = true;
+	if (ops->prepare_remove)
+		ops->prepare_remove(pdev);
+}
+
 void pci_tsm_destroy(struct pci_dev *pdev)
 {
 	struct tsm_dev *tsm_dev = NULL;
@@ -912,9 +927,7 @@ void pci_tsm_destroy(struct pci_dev *pdev)
 	    is_pci_tsm_pf0(pdev)) {
 		struct pci_tsm_pf0 *pf0 = to_pci_tsm_pf0(pdev->tsm);
 
-		mutex_lock(&pf0->lock);
-		pf0->removing = true;
-		mutex_unlock(&pf0->lock);
+		pci_tsm_prepare_remove(pdev);
 
 		if (pf0->dsm_context_users) {
 			struct completion *drain_complete;
@@ -1023,6 +1036,37 @@ out_unlock_registration:
 	}
 out_unlock:
 	up_read(&pci_tsm_rwsem);
+}
+
+/* Reject new device operations before tsm_unregister() waits for users. */
+void pci_tsm_prepare_unregister(struct tsm_dev *tsm_dev)
+{
+	const struct pci_tsm_ops *ops = tsm_dev->pci_ops;
+	struct pci_dev *pdev = NULL;
+
+	if (is_devsec_tsm(tsm_dev)) {
+		if (!ops->prepare_remove)
+			return;
+
+		for_each_pci_dev(pdev) {
+			guard(device)(&pdev->dev);
+			guard(rwsem_write)(&pci_tsm_rwsem);
+
+			if (pdev->tsm && pdev->tsm->tsm_dev == tsm_dev)
+				ops->prepare_remove(pdev);
+		}
+
+		return;
+	}
+
+	guard(rwsem_write)(&pci_tsm_rwsem);
+	for_each_pci_dev(pdev) {
+		if (!pdev->tsm || pdev->tsm->tsm_dev != tsm_dev)
+			continue;
+
+		if (is_pci_tsm_pf0(pdev))
+			pci_tsm_prepare_remove(pdev);
+	}
 }
 
 void pci_tsm_unregister(struct tsm_dev *tsm_dev)
