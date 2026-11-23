@@ -133,8 +133,13 @@ enum device_trust_state {
  * @dead: This device is currently either in the process of or has been
  *	  removed from the system. Any asynchronous events scheduled for this
  *	  device should exit without taking any action.
+ * @cc_accepted: Device accepted for private memory access. Bus code checks
+ *		 this state before enabling DMA during driver attachment.
  *
  * Nothing outside of the driver core should ever touch these fields.
+ *
+ * All bitfield flags are manipulated under device_lock() to avoid
+ * read-modify-write collisions.
  */
 struct device_private {
 	struct klist klist_children;
@@ -151,6 +156,10 @@ struct device_private {
 	enum device_trust_state trust_state;
 	u8 trust_policy_override:1;
 	u8 dead:1;
+#ifdef CONFIG_CONFIDENTIAL_DEVICES
+	u8 cc_accepted:1;
+#endif
+
 };
 #define to_device_private_parent(obj)	\
 	container_of(obj, struct device_private, knode_parent)
