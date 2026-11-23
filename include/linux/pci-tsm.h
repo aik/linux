@@ -24,6 +24,8 @@ struct tsm_dev;
  * @viommu_get_ops: Return operations for a supported TSM-owned vIOMMU type,
  *		  or NULL if unsupported
  * @owner: Module implementing the PCI TSM operations
+ * @prepare_remove: Optional, reject new device operations before TSM unregister
+ *		  waits for users, or before forced PF0 removal.
  *
  * The vIOMMU owner holds a TSM user reference, a device reference and a
  * backend module reference before querying @viommu_get_ops, releasing them
@@ -32,11 +34,17 @@ struct tsm_dev;
  * This operations are mutually exclusive either a tsm_dev instance
  * manages physical link properties or it manages function security
  * states like TDISP lock/unlock.
+ *
+ * @viommu_get_ops runs with the backend module pinned. The PCI/TSM
+ * association is checked during acquisition under pci_tsm_rwsem.
+ * @prepare_remove runs under pci_tsm_rwsem for write, with pci_tsm_pf0::lock
+ * for link devices or device::mutex for device-security operations.
  */
 struct pci_tsm_ops {
 	struct module *owner;
 	const struct iommufd_viommu_ops *(*viommu_get_ops)(
 		struct device *dev, enum iommu_viommu_type type);
+	void (*prepare_remove)(struct pci_dev *pdev);
 
 	/*
 	 * struct pci_tsm_link_ops - Manage physical link and the TSM/DSM session
@@ -160,6 +168,7 @@ void pci_tsm_unlock_association(struct pci_tsm *tsm);
 void pci_tsm_set_ready(struct pci_tsm_pf0 *pf0, bool ready);
 int pci_tsm_register(struct tsm_dev *tsm_dev);
 void pci_tsm_unregister(struct tsm_dev *tsm_dev);
+void pci_tsm_prepare_unregister(struct tsm_dev *tsm_dev);
 int pci_tsm_link_constructor(struct pci_dev *pdev, struct pci_tsm *tsm,
 			     struct tsm_dev *tsm_dev);
 int pci_tsm_pf0_constructor(struct pci_dev *pdev, struct pci_tsm_pf0 *pf0,
@@ -189,6 +198,10 @@ static inline int pci_tsm_register(struct tsm_dev *tsm_dev)
 	return 0;
 }
 static inline void pci_tsm_unregister(struct tsm_dev *tsm_dev)
+{
+}
+
+static inline void pci_tsm_prepare_unregister(struct tsm_dev *tsm_dev)
 {
 }
 
