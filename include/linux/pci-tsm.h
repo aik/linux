@@ -75,15 +75,22 @@ struct pci_tsm_ops {
 	 *	  pci_tsm') for follow-on security state transitions from the
 	 *	  LOCKED state
 	 * @unlock: destroy TSM context and return device to UNLOCKED state
+	 * @dma_enable: enable DMA after PCI DMA configuration, before probe
+	 * @dma_disable: disable DMA on driver detach or DMA/probe failure
 	 *
 	 * Context: @lock and @unlock run under pci_tsm_rwsem held for write to
 	 * sync with TSM unregistration and each other. All operations run under
-	 * the device lock for mutual exclusion with driver attach and detach.
+	 * device::mutex for mutual exclusion with driver attach and detach.
+	 * @dma_enable and @dma_disable run under device::mutex with the TSM user
+	 * reference held, without pci_tsm_rwsem. They must not acquire
+	 * pci_tsm_rwsem or attestation_dev::lock.
 	 */
 	struct_group_tagged(pci_tsm_devsec_ops, devsec_ops,
 		struct pci_tsm *(*lock)(struct tsm_dev *tsm_dev,
 					struct pci_dev *pdev);
 		void (*unlock)(struct pci_tsm *tsm);
+		int (*dma_enable)(struct pci_dev *pdev);
+		int (*dma_disable)(struct pci_dev *pdev);
 	);
 };
 
@@ -175,6 +182,7 @@ struct pci_tsm_devsec {
 	struct pci_tsm_mmio *mmio;
 };
 
+#ifdef CONFIG_PCI_TSM
 /* physical function0 and capable of 'connect' */
 static inline bool is_pci_tsm_pf0(struct pci_dev *pdev)
 {
@@ -208,7 +216,9 @@ static inline bool is_pci_tsm_pf0(struct pci_dev *pdev)
 	return PCI_FUNC(pdev->devfn) == 0;
 }
 
-#ifdef CONFIG_PCI_TSM
+int pci_tsm_dma_prepare(struct pci_dev *pdev);
+int pci_tsm_dma_enable(struct pci_dev *pdev);
+void pci_tsm_dma_cleanup(struct pci_dev *pdev);
 struct pci_tsm *pci_tsm_trylock_association(struct pci_tsm *tsm);
 void pci_tsm_unlock_association(struct pci_tsm *tsm);
 void pci_tsm_set_ready(struct pci_tsm_pf0 *pf0, bool ready);
@@ -234,6 +244,25 @@ struct pci_tsm_mmio *pci_tsm_mmio_alloc_report(struct pci_dev *pdev,
 					    const void *report_data, size_t report_sz);
 int pci_tsm_mmio_free(struct pci_dev *pdev, struct pci_tsm_mmio *mmio);
 #else
+static inline bool is_pci_tsm_pf0(struct pci_dev *pdev)
+{
+	return false;
+}
+
+static inline int pci_tsm_dma_prepare(struct pci_dev *pdev)
+{
+	return 0;
+}
+
+static inline int pci_tsm_dma_enable(struct pci_dev *pdev)
+{
+	return 0;
+}
+
+static inline void pci_tsm_dma_cleanup(struct pci_dev *pdev)
+{
+}
+
 static inline struct pci_tsm *pci_tsm_trylock_association(struct pci_tsm *tsm)
 {
 	return ERR_PTR(-ENODEV);

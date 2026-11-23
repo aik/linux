@@ -306,6 +306,92 @@ static bool is_devsec_tsm(struct tsm_dev *tsm_dev)
 	return tsm_dev && tsm_dev->pci_ops && tsm_dev->pci_ops->devsec_ops.lock;
 }
 
+/*
+ * Driver core already holds pdev->dev.mutex. Guest PCI/TSM operations take
+ * that mutex before pci_tsm_rwsem, so the read acquisition can wait here.
+ * The device mutex and refusal to unlock a driver-attached device keep
+ * pdev->tsm unchanged through DMA configuration and driver attachment.
+ */
+int pci_tsm_dma_prepare(struct pci_dev *pdev)
+{
+	const struct pci_tsm_ops *ops;
+	struct pci_tsm *tsm;
+	int ret = 0;
+
+	device_lock_assert(&pdev->dev);
+	if (!pdev->dev.driver)
+		return 0;
+
+	down_read(&pci_tsm_rwsem);
+
+	tsm = pdev->tsm;
+	if (!tsm || !is_devsec_tsm(tsm->tsm_dev))
+		goto out;
+
+	ops = to_pci_tsm_ops(tsm);
+	if (!ops->dma_enable)
+		goto out;
+
+	/* driver_managed_dma is unsupported. */
+	if (to_pci_driver(pdev->dev.driver)->driver_managed_dma) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+
+	if (!device_cc_accepted(&pdev->dev)) {
+		ret = -EACCES;
+		goto out;
+	}
+
+	/*
+	 * pdev->tsm does not hold a TSM user reference. Take one so
+	 * tsm_unregister() waits until pci_tsm_dma_cleanup() finishes
+	 * calling dma_disable(). tsm_get() also references the TSM device
+	 * and module containing the callbacks.
+	 *
+	 * tsm_dma_pinned records whether DMA setup holds this reference;
+	 * pdev->tsm can also be set when no PCI driver is attached.
+	 */
+	if (IS_ERR(tsm_get(tsm->tsm_dev))) {
+		ret = -ENODEV;
+		goto out;
+	}
+
+	pdev->tsm_dma_pinned = true;
+out:
+	up_read(&pci_tsm_rwsem);
+	return ret;
+}
+
+int pci_tsm_dma_enable(struct pci_dev *pdev)
+{
+	device_lock_assert(&pdev->dev);
+	if (!pdev->tsm_dma_pinned)
+		return 0;
+
+	return to_pci_tsm_ops(pdev->tsm)->dma_enable(pdev);
+}
+
+void pci_tsm_dma_cleanup(struct pci_dev *pdev)
+{
+	const struct pci_tsm_ops *ops;
+	struct tsm_dev *tsm_dev;
+	int ret;
+
+	device_lock_assert(&pdev->dev);
+	if (!pdev->tsm_dma_pinned)
+		return;
+
+	ops = to_pci_tsm_ops(pdev->tsm);
+	tsm_dev = pdev->tsm->tsm_dev;
+	ret = ops->dma_disable(pdev);
+	if (ret)
+		/* TODO: Prevent DMA to private memory before releasing the TSM reference. */
+		pci_err(pdev, "Failed to revoke confidential DMA (%d)\n", ret);
+	pdev->tsm_dma_pinned = false;
+	tsm_put_device(tsm_dev);
+}
+
 /**
  * pci_tsm_trylock_association() - Lock and check a PCI function's TSM state
  * @tsm: struct pci_tsm kept allocated by the caller throughout the operation
@@ -1201,6 +1287,9 @@ int pci_tsm_register(struct tsm_dev *tsm_dev)
 		return -EINVAL;
 
 	if (is_link_tsm(tsm_dev) && is_devsec_tsm(tsm_dev))
+		return -EINVAL;
+
+	if (!!tsm_dev->pci_ops->dma_enable != !!tsm_dev->pci_ops->dma_disable)
 		return -EINVAL;
 
 	guard(rwsem_write)(&pci_tsm_rwsem);
