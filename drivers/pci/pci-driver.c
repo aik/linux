@@ -5,6 +5,7 @@
  */
 
 #include <linux/pci.h>
+#include <linux/pci-tsm.h>
 #include <linux/module.h>
 #include <linux/init.h>
 #include <linux/device.h>
@@ -1732,8 +1733,13 @@ static int pci_bus_num_vf(struct device *dev)
 static int pci_dma_configure(struct device *dev)
 {
 	const struct device_driver *drv = READ_ONCE(dev->driver);
+	bool use_default_domain = drv && !to_pci_driver(drv)->driver_managed_dma;
 	struct device *bridge;
 	int ret = 0;
+
+	ret = pci_tsm_dma_prepare(to_pci_dev(dev));
+	if (ret)
+		return ret;
 
 	bridge = pci_get_host_bridge_device(to_pci_dev(dev));
 
@@ -1757,12 +1763,34 @@ static int pci_dma_configure(struct device *dev)
 	pci_put_host_bridge_device(bridge);
 
 	/* @drv may not be valid when we're called from the IOMMU layer */
-	if (!ret && drv && !to_pci_driver(drv)->driver_managed_dma) {
+	if (!ret && use_default_domain) {
 		ret = iommu_device_use_default_domain(dev);
 		if (ret)
-			arch_teardown_dma_ops(dev);
+			goto err_arch;
 	}
 
+	if (ret)
+		goto err_arch;
+
+	if (drv) {
+		ret = pci_tsm_dma_enable(to_pci_dev(dev));
+		if (ret) {
+			/* Driver core does not call dma_cleanup on this failure. */
+			pci_tsm_dma_cleanup(to_pci_dev(dev));
+			if (use_default_domain)
+				iommu_device_unuse_default_domain(dev);
+
+			arch_teardown_dma_ops(dev);
+			return ret;
+		}
+	}
+
+	return 0;
+
+err_arch:
+	pci_tsm_dma_cleanup(to_pci_dev(dev));
+
+	arch_teardown_dma_ops(dev);
 	return ret;
 }
 
@@ -1770,6 +1798,7 @@ static void pci_dma_cleanup(struct device *dev)
 {
 	struct pci_driver *driver = to_pci_driver(dev->driver);
 
+	pci_tsm_dma_cleanup(to_pci_dev(dev));
 	if (!driver->driver_managed_dma)
 		iommu_device_unuse_default_domain(dev);
 }
