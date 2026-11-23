@@ -123,4 +123,8 @@ int tsm_report_unregister(const struct tsm_report_ops *ops);
 struct tsm_dev *tsm_register(struct device *parent, const struct pci_tsm_ops *ops);
 void tsm_unregister(struct tsm_dev *tsm_dev);
 struct tsm_dev *find_tsm_dev(int id);
+
+struct pci_ide;
+int tsm_ide_stream_register(struct pci_ide *ide, struct tsm_dev *tsm_dev);
+void tsm_ide_stream_unregister(struct pci_ide *ide);
 #endif /* __TSM_H */
