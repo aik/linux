@@ -4,6 +4,7 @@
 #include <linux/completion.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
+#include <linux/rwsem.h>
 #include <uapi/linux/iommufd.h>
 
 struct iommufd_viommu_ops;
@@ -111,6 +112,7 @@ struct pci_tsm {
  *	blocks link disconnect
  * @dsm_context_drain_complete: completed when the last context is released
  * @removing: reject new contexts while the DSM is being removed
+ * @ready: TSM driver has completed the checks and setup needed for assignment
  * @doe_mb: PCIe Data Object Exchange mailbox
  */
 struct pci_tsm_pf0 {
@@ -119,6 +121,7 @@ struct pci_tsm_pf0 {
 	unsigned int dsm_context_users;
 	struct completion dsm_context_drain_complete;
 	bool removing;
+	bool ready;
 	struct pci_doe_mb *doe_mb;
 };
 
@@ -156,6 +159,7 @@ static inline bool is_pci_tsm_pf0(struct pci_dev *pdev)
 }
 
 #ifdef CONFIG_PCI_TSM
+void pci_tsm_set_ready(struct pci_tsm_pf0 *pf0, bool ready);
 int pci_tsm_register(struct tsm_dev *tsm_dev);
 void pci_tsm_unregister(struct tsm_dev *tsm_dev);
 int pci_tsm_link_constructor(struct pci_dev *pdev, struct pci_tsm *tsm,
@@ -175,6 +179,10 @@ bool pci_tsm_context_match_device(struct pci_tsm_context *context,
 				  struct pci_dev *pdev);
 struct tsm_dev *pci_tsm_get_device(struct pci_dev *pdev);
 #else
+static inline void pci_tsm_set_ready(struct pci_tsm_pf0 *pf0, bool ready)
+{
+}
+
 static inline int pci_tsm_register(struct tsm_dev *tsm_dev)
 {
 	return 0;
@@ -222,4 +230,6 @@ pci_tsm_context_match_device(struct pci_tsm_context *context,
 	return false;
 }
 #endif
+extern struct rw_semaphore pci_tsm_rwsem;
+
 #endif /*__PCI_TSM_H */
