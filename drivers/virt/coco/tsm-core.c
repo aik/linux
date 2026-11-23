@@ -10,9 +10,10 @@
 #include <linux/cleanup.h>
 #include <linux/jiffies.h>
 #include <linux/pci-tsm.h>
-#include <linux/pci-ide.h>
 #include <linux/pid.h>
 #include <linux/sched.h>
+
+#include <linux/pci-ide.h>
 
 /* The caller must hold a tsm_get_device() reference for the entire use. */
 const struct iommufd_viommu_ops *tsm_viommu_get_ops(struct tsm_dev *tsm_dev,
@@ -25,10 +26,53 @@ const struct iommufd_viommu_ops *tsm_viommu_get_ops(struct tsm_dev *tsm_dev,
 }
 EXPORT_SYMBOL_GPL(tsm_viommu_get_ops);
 
+static ssize_t pci_mode_show(struct device *dev, struct device_attribute *attr,
+			     char *buf)
+{
+	struct tsm_dev *tsm_dev = container_of(dev, struct tsm_dev, dev);
+	const struct pci_tsm_ops *ops = tsm_dev->pci_ops;
+
+	if (ops->connect)
+		return sysfs_emit(buf, "link\n");
+
+	if (ops->lock)
+		return sysfs_emit(buf, "devsec\n");
+
+	return sysfs_emit(buf, "none\n");
+}
+static DEVICE_ATTR_RO(pci_mode);
+
+static umode_t tsm_pci_visible(struct kobject *kobj, struct attribute *attr, int n)
+{
+	struct device *dev = container_of(kobj, struct device, kobj);
+	struct tsm_dev *tsm_dev = container_of(dev, struct tsm_dev, dev);
+
+	if (tsm_dev->pci_ops)
+		return attr->mode;
+
+	return 0;
+}
+
+static struct attribute *tsm_pci_attrs[] = {
+	&dev_attr_pci_mode.attr,
+	NULL
+};
+
+static const struct attribute_group tsm_pci_group = {
+	.attrs = tsm_pci_attrs,
+	.is_visible = tsm_pci_visible,
+};
+
+static const struct attribute_group *tsm_pci_groups[] = {
+	&tsm_pci_group,
+	NULL
+};
+
 static void tsm_release(struct device *);
 static const struct class tsm_class = {
 	.name		= "tsm",
-	.dev_release	= tsm_release
+	.dev_release	= tsm_release,
+	.dev_groups	= tsm_pci_groups,
 };
 static DEFINE_IDA(tsm_ida);
 
