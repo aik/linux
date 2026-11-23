@@ -25,7 +25,8 @@
  * Provide a read/write lock against the init / exit of pdev tsm
  * capabilities and arrival/departure of a TSM instance
  */
-static DECLARE_RWSEM(pci_tsm_rwsem);
+DECLARE_RWSEM(pci_tsm_rwsem);
+EXPORT_SYMBOL_GPL(pci_tsm_rwsem);
 
 /*
  * Count of TSMs registered that support physical link operations vs device
@@ -283,6 +284,26 @@ static bool is_devsec_tsm(struct tsm_dev *tsm_dev)
 	return tsm_dev && tsm_dev->pci_ops && tsm_dev->pci_ops->devsec_ops.lock;
 }
 
+/**
+ * pci_tsm_set_ready() - Set when PF0 permits device assignment
+ * @ready: whether the device is ready for assignment
+ *
+ * pci_tsm_context_get() rejects requests with -EACCES while pf0->ready
+ * is false. A TSM driver can clear it during connect and set it after
+ * completing authentication, evidence acceptance and device setup.
+ *
+ * Hold pci_tsm_rwsem for write and pf0->lock through device setup and
+ * this update. pci_tsm_context_get() checks ready under pf0->lock, so
+ * device assignment cannot proceed before setup completes.
+ */
+void pci_tsm_set_ready(struct pci_tsm_pf0 *pf0, bool ready)
+{
+	lockdep_assert_held_write(&pci_tsm_rwsem);
+	lockdep_assert_held(&pf0->lock);
+	pf0->ready = ready;
+}
+EXPORT_SYMBOL_GPL(pci_tsm_set_ready);
+
 static ssize_t connect_store(struct device *dev, struct device_attribute *attr,
 			     const char *buf, size_t len)
 {
@@ -357,6 +378,11 @@ int pci_tsm_context_get(struct pci_dev *pdev, struct tsm_dev *tsm_dev)
 	mutex_lock(&pf0->lock);
 	if (pf0->removing) {
 		rc = -ENODEV;
+		goto out_unlock_mutex;
+	}
+
+	if (!pf0->ready) {
+		rc = -EACCES;
 		goto out_unlock_mutex;
 	}
 
@@ -662,6 +688,8 @@ int pci_tsm_pf0_constructor(struct pci_dev *pdev, struct pci_tsm_pf0 *pf0,
 	init_completion(&pf0->dsm_context_drain_complete);
 	pf0->dsm_context_users = 0;
 	pf0->removing = false;
+	/* Default to ready for TSM drivers that complete setup during connect. */
+	pf0->ready = true;
 	/*
 	 * Note, low-level TSM driver responsible for determining if it wants to
 	 * proceed with a device that has no DOE mailbox. TSM may have an
