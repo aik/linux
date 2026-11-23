@@ -263,6 +263,8 @@ int tsm_unregister(struct tsm_dev *tsm_dev)
 	}
 
 	tsm_dev->unregistering = true;
+	if (IS_ENABLED(CONFIG_PCI_TSM) && tsm_dev->pci_ops)
+		pci_tsm_prepare_unregister(tsm_dev);
 
 	device_del(&tsm_dev->dev);
 	/* No new user references can be acquired while the write lock is held. */
