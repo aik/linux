@@ -285,6 +285,72 @@ static bool is_devsec_tsm(struct tsm_dev *tsm_dev)
 }
 
 /**
+ * pci_tsm_trylock_association() - Lock and check a PCI function's TSM state
+ * @tsm: struct pci_tsm kept allocated by the caller throughout the operation
+ *
+ * For a TSM implementing devsec_ops, first trylock tsm->pdev->dev.mutex to
+ * prevent PCI driver attachment during MMIO validation and device setup.
+ * Then acquire pci_tsm_rwsem for write before checking that tsm->pdev->tsm
+ * still points to @tsm. A TSM implementing link_ops only needs the rwsem.
+ *
+ * Host disconnect holds pci_tsm_rwsem for write; guest unlock also
+ * holds pdev->dev.mutex. Both unregister attestation, which waits for
+ * running CTLV ioctls by taking ctlv::registration_lock for write.
+ *
+ * evidence-accept holds that registration lock for read when calling
+ * this helper. It must return -EAGAIN rather than wait for the locks
+ * held by disconnect or unlock, otherwise neither call can finish.
+ *
+ * Return: @tsm with the locks held, ERR_PTR(-EAGAIN) on lock contention, or
+ * ERR_PTR(-ENODEV) if tsm->pdev->tsm no longer points to @tsm.
+ */
+struct pci_tsm *pci_tsm_trylock_association(struct pci_tsm *tsm)
+{
+	struct pci_dev *pdev = tsm->pdev;
+	bool devsec = is_devsec_tsm(tsm->tsm_dev);
+
+	if (devsec && !device_trylock(&pdev->dev))
+		return ERR_PTR(-EAGAIN);
+
+	if (!down_write_trylock(&pci_tsm_rwsem)) {
+		if (devsec)
+			device_unlock(&pdev->dev);
+
+		return ERR_PTR(-EAGAIN);
+	}
+
+	if (pdev->tsm != tsm) {
+		up_write(&pci_tsm_rwsem);
+
+		if (devsec)
+			device_unlock(&pdev->dev);
+
+		return ERR_PTR(-ENODEV);
+	}
+
+	return tsm;
+}
+EXPORT_SYMBOL_GPL(pci_tsm_trylock_association);
+
+/**
+ * pci_tsm_unlock_association() - Release locks protecting a PCI function's TSM state
+ * @tsm: struct pci_tsm returned by a successful pci_tsm_trylock_association()
+ *
+ */
+void pci_tsm_unlock_association(struct pci_tsm *tsm)
+{
+	struct pci_dev *pdev = tsm->pdev;
+	bool devsec = is_devsec_tsm(tsm->tsm_dev);
+
+	lockdep_assert_held_write(&pci_tsm_rwsem);
+	up_write(&pci_tsm_rwsem);
+
+	if (devsec)
+		device_unlock(&pdev->dev);
+}
+EXPORT_SYMBOL_GPL(pci_tsm_unlock_association);
+
+/**
  * pci_tsm_set_ready() - Set when PF0 permits device assignment
  * @ready: whether the device is ready for assignment
  *

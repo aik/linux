@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 #ifndef __PCI_TSM_H
 #define __PCI_TSM_H
+#include <linux/cleanup.h>
 #include <linux/completion.h>
 #include <linux/mutex.h>
 #include <linux/pci.h>
@@ -154,6 +155,8 @@ static inline bool is_pci_tsm_pf0(struct pci_dev *pdev)
 }
 
 #ifdef CONFIG_PCI_TSM
+struct pci_tsm *pci_tsm_trylock_association(struct pci_tsm *tsm);
+void pci_tsm_unlock_association(struct pci_tsm *tsm);
 void pci_tsm_set_ready(struct pci_tsm_pf0 *pf0, bool ready);
 int pci_tsm_register(struct tsm_dev *tsm_dev);
 void pci_tsm_unregister(struct tsm_dev *tsm_dev);
@@ -168,6 +171,15 @@ int pci_tsm_context_get(struct pci_dev *pdev, struct tsm_dev *tsm_dev);
 void pci_tsm_context_put(struct pci_dev *pdev);
 struct tsm_dev *pci_tsm_get_device(struct pci_dev *pdev);
 #else
+static inline struct pci_tsm *pci_tsm_trylock_association(struct pci_tsm *tsm)
+{
+	return ERR_PTR(-ENODEV);
+}
+
+static inline void pci_tsm_unlock_association(struct pci_tsm *tsm)
+{
+}
+
 static inline void pci_tsm_set_ready(struct pci_tsm_pf0 *pf0, bool ready)
 {
 }
@@ -196,6 +208,11 @@ static inline void pci_tsm_context_put(struct pci_dev *pdev)
 }
 
 #endif
+
+DEFINE_FREE(pci_tsm_unlock, struct pci_tsm *,
+	if (!IS_ERR_OR_NULL(_T))
+		pci_tsm_unlock_association(_T))
+
 extern struct rw_semaphore pci_tsm_rwsem;
 
 #endif /*__PCI_TSM_H */
