@@ -162,4 +162,8 @@ tsm_viommu_get_ops(struct tsm_dev *tsm_dev, struct device *dev,
 	return NULL;
 }
 #endif
+
+struct pci_ide;
+int tsm_ide_stream_register(struct pci_ide *ide, struct tsm_dev *tsm_dev);
+void tsm_ide_stream_unregister(struct pci_ide *ide);
 #endif /* __TSM_H */
