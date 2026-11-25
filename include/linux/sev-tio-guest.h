@@ -17,8 +17,6 @@ struct tsm_dev;
  */
 struct tsm_dev *sev_tio_guest_register(struct device *dev, struct snp_msg_desc *mdesc);
 void sev_tio_guest_unregister(struct tsm_dev *tsmdev);
-/* Move a locked TDI to RUN and accept the device, to be called from evidence-accept */
-int sev_tio_guest_accept(struct pci_dev *pdev);
 #else
 static inline struct tsm_dev *sev_tio_guest_register(struct device *dev,
 						     struct snp_msg_desc *mdesc)
@@ -28,11 +26,6 @@ static inline struct tsm_dev *sev_tio_guest_register(struct device *dev,
 
 static inline void sev_tio_guest_unregister(struct tsm_dev *tsmdev)
 {
-}
-
-static inline int sev_tio_guest_accept(struct pci_dev *pdev)
-{
-	return -ENODEV;
 }
 #endif
 
