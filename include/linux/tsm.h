@@ -128,4 +128,23 @@ struct tsm_dev *find_tsm_dev(int id);
 struct pci_ide;
 int tsm_ide_stream_register(struct pci_ide *ide, struct tsm_dev *tsm_dev);
 void tsm_ide_stream_unregister(struct pci_ide *ide);
+
+#ifdef CONFIG_TSM
+struct tsm_dev *tsm_get_device(struct device *dev);
+void tsm_put_device(struct tsm_dev *tsm_dev);
+#else
+static inline struct tsm_dev *tsm_get_device(struct device *dev)
+{
+	return NULL;
+}
+
+static inline void tsm_put_device(struct tsm_dev *tsm_dev)
+{
+}
+#endif
+
+DEFINE_FREE(tsm_put_device, struct tsm_dev *,
+	if (!IS_ERR_OR_NULL(_T))
+		tsm_put_device(_T))
+
 #endif /* __TSM_H */
