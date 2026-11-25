@@ -176,7 +176,7 @@ static const struct ctlv_ext_fill_schema ctlv_attestation_spdm_ext_fill_schemas[
 /* The enum extension points this family fills. */
 static const struct ctlv_enum_fill_schema ctlv_attestation_spdm_enum_fill_schemas[] = {
 	CTLV_ENUM_FILL_SCHEMA(CTLV_FAMILY_ATTESTATION,
-			      CTLV_ATTESTATION_ENUM_EXT_EVIDENCE_VENDOR_FORMAT, 8),
+			      CTLV_ATTESTATION_ENUM_EXT_EVIDENCE_VENDOR_FORMAT, 9),
 };
 
 /* The ops this family declares, in declaration order. */

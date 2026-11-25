@@ -32,6 +32,11 @@ enums:
     - cca-binding
     # Raw caller nonce, whose binding is checked against signed measurements.
     - nonce
+    # AMD SEV-TIO device binding: the TIO_MSG_TDI_INFO_RSP structure that the
+    # PSP returned over the secure guest request channel, without its
+    # authentication tag. It holds the TDI state, the SPDM algorithms in use
+    # and the certificate, measurement and interface report digests.
+    - sev-tio-binding
   # Native connection lifecycle, independently of the device trust policy.
   spdm-status:
     # Context exists; no authenticated connection yet.

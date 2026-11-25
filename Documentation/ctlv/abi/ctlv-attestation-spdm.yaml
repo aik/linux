@@ -12,7 +12,7 @@ family: {name: ctlv-attestation-spdm, id: 3, inherits: ctlv-attestation}
 enums:
   evidence-vendor-format: {cert-chain-der: 1, vca: 2, transcript: 3,
                            spdm-bundle: 4, measurements: 5, interface-report: 6,
-                           cca-binding: 7, nonce: 8}
+                           cca-binding: 7, nonce: 8, sev-tio-binding: 9}
   spdm-status: {prepared: 1, authenticated: 2, accepted: 3, failed: 4,
                 discovered: 5}
 records:
