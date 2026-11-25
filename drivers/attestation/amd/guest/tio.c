@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <linux/attestation-spdm.h>
 #include <linux/bitops.h>
 #include <linux/dma-mapping.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/pci.h>
 #include <linux/psp-sev.h>
+#include <linux/sev-tio-evidence.h>
 #include <linux/sev-tio-guest.h>
 #include <linux/slab.h>
 #include <linux/tsm.h>
 #include <linux/pci-tsm.h>
 #include <crypto/gcm.h>
+#include <uapi/ctlv/ctlv_attestation_spdm_gen.h>
 #include <uapi/linux/sev-guest.h>
 
 #include <asm/svm.h>
@@ -49,19 +52,22 @@ static void *sev_alloc_shared_pages(struct device *dev, unsigned long npages,
 	return dma_alloc_coherent(dev, npages << PAGE_SHIFT, dma_handle, GFP_KERNEL);
 }
 
-struct tio_report {
+struct tio_blob {
 	void *data;
 	size_t len;
 };
+
+struct tio_guest_att;
 
 struct tio_guest_tdi {
 	struct pci_tsm_devsec ds;
 	struct sev_tio_guest *tio;
 	u64 tdi_id; /* Runtime FW generated TDI id */
-	struct tio_report report; /* TDISP Device Interface Report */
+	struct tio_blob report; /* TDISP Device Interface Report */
+	struct tio_guest_att *att;
 };
 
-static void tio_report_clear(struct tio_report *obj)
+static void tio_blob_clear(struct tio_blob *obj)
 {
 	if (!obj)
 		return;
@@ -71,11 +77,11 @@ static void tio_report_clear(struct tio_report *obj)
 	obj->len = 0;
 }
 
-static int tio_report_assign(struct tio_report *obj, const void *src, size_t len)
+static int tio_blob_assign(struct tio_blob *obj, const void *src, size_t len)
 {
 	void *copy;
 
-	tio_report_clear(obj);
+	tio_blob_clear(obj);
 	if (!len || !src)
 		return 0;
 
@@ -86,6 +92,57 @@ static int tio_report_assign(struct tio_report *obj, const void *src, size_t len
 	obj->data = copy;
 	obj->len = len;
 	return 0;
+}
+
+struct tio_msg_tdi_info_req {
+	u64 tdi_id;
+	u8 reserved[8];
+} __packed;
+
+enum {
+	TIO_MSG_TDI_INFO_RSP_STATUS_BOUND = 0,
+	TIO_MSG_TDI_INFO_RSP_STATUS_INVALID = 1,
+	TIO_MSG_TDI_INFO_RSP_STATUS_UNBOUND = 2,
+};
+
+struct tio_msg_tdi_info_rsp {
+	u64 tdi_id;
+	u16 status; /* TIO_MSG_TDI_INFO_RSP_STATUS_xxx */
+	u8 reserved1[6];
+
+	u32 meas_digest_valid:1;
+	u32 meas_digest_fresh:1;
+	u32 reserved2:30;
+
+	/* These are TDISP's LOCK_INTERFACE_REQUEST flags */
+	u32 no_fw_update:1;
+	u32 cache_line_size:1;
+	u32 lock_msix:1;
+	u32 bind_p2p:1;
+	u32 all_request_redirect:1;
+	u32 reserved3:27;
+
+	u64 spdm_algos;
+	u8 certs_digest[48];
+	u8 meas_digest[48];
+	u8 interface_report_digest[48];
+	u64 tdi_report_count;
+	u64 reserved4;
+} __packed;
+
+/* Everything TIO_MSG_TDI_INFO_REQ can return */
+struct tio_info {
+	struct tio_msg_tdi_info_rsp rsp;
+	struct tio_blob certs;
+	struct tio_blob meas;
+	struct tio_blob report;
+};
+
+static void tio_info_clear(struct tio_info *info)
+{
+	tio_blob_clear(&info->certs);
+	tio_blob_clear(&info->meas);
+	tio_blob_clear(&info->report);
 }
 
 static int handle_tio_guest_request(struct sev_tio_guest *tio, u8 type,
@@ -135,24 +192,35 @@ error_exit:
 	return ret;
 }
 
-static int guest_request_tio_data(struct sev_tio_guest *tio, u8 type,
-				  void *req_buf, size_t req_sz, void *resp_buf, u32 resp_sz,
-				  u64 bdfn, struct tio_report *report,
-				  u64 *fw_err)
+/*
+ * Sends TIO_MSG_TDI_INFO_REQ asking for the blobs in @flags
+ * (SVM_VMGEXIT_SEV_TIO_GR_INFO_xxx). @nonce is the SPDM measurements nonce, it
+ * is passed to the host in the first bytes of the data buffer.
+ */
+static int guest_request_tio_data(struct sev_tio_guest *tio, u64 tdi_id, u64 bdfn, u64 flags,
+				  const u8 *nonce, struct tio_info *info, u64 *fw_err)
 {
-	u64 npages = TIO_DATA_PAGES, param = 0;
+	size_t resp_len = sizeof(struct tio_msg_tdi_info_rsp) + AUTHTAG_LEN;
+	struct tio_msg_tdi_info_rsp *rsp __free(kfree_sensitive) = kzalloc(resp_len, GFP_KERNEL);
+	struct tio_msg_tdi_info_req req = {
+		.tdi_id = tdi_id,
+	};
+	u64 npages = TIO_DATA_PAGES, param = flags;
 	struct tio_blob_table_entry *pt;
 	dma_addr_t dh = 0;
 	int rc;
 
-	pt = sev_alloc_shared_pages(tio->dev, TIO_DATA_PAGES, &dh);
+	if (!rsp)
+		return -ENOMEM;
+
+	pt = sev_alloc_shared_pages(tio->dev, npages, &dh);
 	if (!pt)
 		return -ENOMEM;
 
-	if (report)
-		param |= SVM_VMGEXIT_SEV_TIO_GR_INFO_REPORT;
+	if (nonce && (flags & SVM_VMGEXIT_SEV_TIO_GR_INFO_MEAS))
+		memcpy(pt, nonce, SPDM_MEASUREMENTS_NONCE_LEN);
 
-	rc = handle_tio_guest_request(tio, type, req_buf, req_sz, resp_buf, resp_sz,
+	rc = handle_tio_guest_request(tio, TIO_MSG_TDI_INFO_REQ, &req, sizeof(req), rsp, resp_len,
 				      pt, &npages, &bdfn, &param, fw_err);
 	if (npages > TIO_DATA_PAGES) {
 		sev_free_shared_pages(tio->dev, pt, TIO_DATA_PAGES, dh);
@@ -160,18 +228,22 @@ static int guest_request_tio_data(struct sev_tio_guest *tio, u8 type,
 		if (!pt)
 			return -ENOMEM;
 
-		rc = handle_tio_guest_request(tio, type, req_buf, req_sz, resp_buf, resp_sz,
-					      pt, &npages, &bdfn, &param, fw_err);
+		if (nonce && (flags & SVM_VMGEXIT_SEV_TIO_GR_INFO_MEAS))
+			memcpy(pt, nonce, SPDM_MEASUREMENTS_NONCE_LEN);
+
+		rc = handle_tio_guest_request(tio, TIO_MSG_TDI_INFO_REQ, &req, sizeof(req),
+					      rsp, resp_len, pt, &npages, &bdfn, &param,
+					      fw_err);
 	}
 	if (rc)
 		goto out_free_pt;
 
-	if (report)
-		tio_report_clear(report);
+	tio_info_clear(info);
+	info->rsp = *rsp;
 
 	for (unsigned int i = 0; i < 3; ++i) {
-		u8 *ptr = ((u8 *)pt) + pt[i].offset;
 		size_t len = pt[i].length;
+		struct tio_blob *blob = NULL;
 
 		if (guid_is_null(&pt[i].guid))
 			break;
@@ -179,10 +251,26 @@ static int guest_request_tio_data(struct sev_tio_guest *tio, u8 type,
 		if (!len)
 			continue;
 
-		if (guid_equal(&pt[i].guid, &TIO_GUID_REPORT) && report)
-			rc = tio_report_assign(report, ptr, len);
+		/* The table is written by the host, do not trust it */
+		if (pt[i].offset > (npages << PAGE_SHIFT) ||
+		    len > (npages << PAGE_SHIFT) - pt[i].offset) {
+			rc = -EPROTO;
+			goto out_clear_blobs;
+		}
+
+		if (guid_equal(&pt[i].guid, &TIO_GUID_REPORT) &&
+		    (flags & SVM_VMGEXIT_SEV_TIO_GR_INFO_REPORT))
+			blob = &info->report;
+		else if (guid_equal(&pt[i].guid, &TIO_GUID_MEASUREMENTS) &&
+			 (flags & SVM_VMGEXIT_SEV_TIO_GR_INFO_MEAS))
+			blob = &info->meas;
+		else if (guid_equal(&pt[i].guid, &TIO_GUID_CERTIFICATES) &&
+			 (flags & SVM_VMGEXIT_SEV_TIO_GR_INFO_CERTS))
+			blob = &info->certs;
 		else
 			continue;
+
+		rc = tio_blob_assign(blob, (u8 *)pt + pt[i].offset, len);
 		if (rc)
 			goto out_clear_blobs;
 	}
@@ -191,67 +279,27 @@ static int guest_request_tio_data(struct sev_tio_guest *tio, u8 type,
 	return 0;
 
 out_clear_blobs:
-	if (report)
-		tio_report_clear(report);
+	tio_info_clear(info);
 out_free_pt:
 	sev_free_shared_pages(tio->dev, pt, npages, dh);
 	return rc;
 }
 
-struct tio_msg_tdi_info_req {
-	u64 tdi_id;
-	u8 reserved[8];
-} __packed;
-
-enum {
-	TIO_MSG_TDI_INFO_RSP_STATUS_BOUND = 0,
-	TIO_MSG_TDI_INFO_RSP_STATUS_INVALID = 1,
-	TIO_MSG_TDI_INFO_RSP_STATUS_UNBOUND = 2,
-};
-
-struct tio_msg_tdi_info_rsp {
-	u64 tdi_id;
-	u16 status; /* TIO_MSG_TDI_INFO_RSP_STATUS_xxx */
-	u8 reserved1[6];
-
-	u32 meas_digest_valid:1;
-	u32 meas_digest_fresh:1;
-	u32 reserved2:30;
-
-	/* These are TDISP's LOCK_INTERFACE_REQUEST flags */
-	u32 no_fw_update:1;
-	u32 cache_line_size:1;
-	u32 lock_msix:1;
-	u32 bind_p2p:1;
-	u32 all_request_redirect:1;
-	u32 reserved3:27;
-
-	u64 spdm_algos;
-	u8 certs_digest[48];
-	u8 meas_digest[48];
-	u8 interface_report_digest[48];
-	u64 tdi_report_count;
-	u64 reserved4;
-} __packed;
-
 static int tio_tdi_status(struct pci_dev *pdev, struct sev_tio_guest *tio,
-			  uint64_t tdi_id, struct tio_report *report)
+			  uint64_t tdi_id, struct tio_blob *report)
 {
-	size_t resp_len = sizeof(struct tio_msg_tdi_info_rsp) + AUTHTAG_LEN;
-	struct tio_msg_tdi_info_rsp *rsp __free(kfree_sensitive) = kzalloc(resp_len, GFP_KERNEL);
-	struct tio_msg_tdi_info_req req = {
-		.tdi_id = tdi_id,
-	};
+	struct tio_info info = {};
 	u64 fw_err = 0;
 	int rc;
 
 	pci_notice(pdev, "TDI info");
-	if (!rsp)
-		return -ENOMEM;
+	rc = guest_request_tio_data(tio, tdi_id, ghcb_tio_sbdfn(pdev),
+				    SVM_VMGEXIT_SEV_TIO_GR_INFO_REPORT, NULL, &info, &fw_err);
+	if (!rc) {
+		swap(*report, info.report);
+		tio_info_clear(&info);
+	}
 
-	rc = guest_request_tio_data(tio, TIO_MSG_TDI_INFO_REQ, &req,
-				    sizeof(req), rsp, resp_len,
-				    ghcb_tio_sbdfn(pdev), report, &fw_err);
 	return rc;
 }
 
@@ -571,6 +619,184 @@ static int tio_tdi_sdte_write(struct pci_dev *pdev, struct sev_tio_guest *tio,
 	return 0;
 }
 
+static int tio_guest_accept(struct pci_dev *pdev);
+
+/*
+ * Evidence reporting through the attestation SPDM interface. Each locked TDI gets
+ * a guest role endpoint: collect() asks the PSP, via the host, for the certificates,
+ * the measurements signed over the verifier's nonce, the TDISP interface report
+ * and the TDI binding; accept() moves the TDI to RUN and accepts the device.
+ */
+struct tio_guest_att {
+	struct attestation_spdm spdm; /* First */
+	struct tio_guest_tdi *gtdi;
+};
+
+#define tio_att_to_gtdi(s)	(container_of((s), struct tio_guest_att, spdm)->gtdi)
+
+#define TIO_ATT_SLOT		0
+#define TIO_ATT_SLOT		0
+
+static int tio_att_collect(struct attestation_spdm *spdm, unsigned int slot,
+			   const u8 *nonce, size_t nonce_length,
+			   const u8 *key_digest, size_t key_digest_length,
+			   struct attestation_spdm_data *data)
+{
+	struct tio_guest_tdi *gtdi = tio_att_to_gtdi(spdm);
+	struct pci_dev *pdev = gtdi->ds.base_tsm.pdev;
+	struct tio_info info = {};
+	const u8 *der;
+	size_t der_len;
+	u64 fw_err = 0;
+	int ret;
+
+	if (slot != TIO_ATT_SLOT || !nonce || nonce_length != SPDM_MEASUREMENTS_NONCE_LEN)
+		return -EINVAL;
+
+	/* The PSP cannot select the measurement signing key */
+	if (key_digest_length)
+		return -EOPNOTSUPP;
+
+	struct pci_tsm *tsm __free(pci_tsm_unlock) = pci_tsm_trylock_association(&gtdi->ds.base_tsm);
+	if (IS_ERR(tsm))
+		return PTR_ERR(tsm);
+
+	ret = guest_request_tio_data(gtdi->tio, gtdi->tdi_id, ghcb_tio_sbdfn(pdev),
+				     SVM_VMGEXIT_SEV_TIO_GR_INFO_CERTS |
+				     SVM_VMGEXIT_SEV_TIO_GR_INFO_MEAS |
+				     SVM_VMGEXIT_SEV_TIO_GR_INFO_REPORT,
+				     nonce, &info, &fw_err);
+	if (ret)
+		goto out;
+
+	if (fw_err) {
+		pci_err(pdev, "TDI info failed, fw_err=0x%llx\n", fw_err);
+		ret = -EIO;
+		goto out;
+	}
+
+	/* Recheck the binding: it must still be this TDI, locked, with measurements present */
+	if (info.rsp.tdi_id != gtdi->tdi_id ||
+	    info.rsp.status != TIO_MSG_TDI_INFO_RSP_STATUS_BOUND) {
+		ret = -ENODEV;
+		goto out;
+	}
+
+	if (!info.rsp.meas_digest_valid) {
+		ret = -ENODATA;
+		goto out;
+	}
+
+	if (!info.certs.data || !info.meas.data || !info.report.data) {
+		ret = -ENODATA;
+		goto out;
+	}
+
+	/* The report was used to set up MMIO, it must not change underneath */
+	if (info.report.len != gtdi->report.len ||
+	    memcmp(info.report.data, gtdi->report.data, info.report.len)) {
+		pci_err(pdev, "TDISP interface report has changed\n");
+		ret = -EIO;
+		goto out;
+	}
+
+	ret = sev_tio_certs_to_der(info.certs.data, info.certs.len, &der, &der_len);
+	if (ret)
+		goto out;
+
+	ret = attestation_spdm_object_set(data, slot, der, der_len);
+	if (ret)
+		goto out;
+
+	ret = attestation_spdm_object_set(data, ATTESTATION_SPDM_MEASUREMENTS, info.meas.data,
+					  info.meas.len);
+	if (ret)
+		goto out;
+
+	/*
+	 * The PSP offers no SPDM message transcript, the measurements blob is the only
+	 * record of the exchange which signed the measurements so use it for both.
+	 */
+	ret = attestation_spdm_object_set(data, ATTESTATION_SPDM_TRANSCRIPT, info.meas.data,
+					  info.meas.len);
+	if (ret)
+		goto out;
+
+	ret = attestation_spdm_object_set(data, ATTESTATION_SPDM_REPORT, info.report.data,
+					  info.report.len);
+	if (ret)
+		goto out;
+
+	ret = attestation_spdm_object_set(data, ATTESTATION_SPDM_BINDING, &info.rsp,
+					  sizeof(info.rsp));
+	if (ret)
+		goto out;
+
+	data->info.authenticated_slots = BIT(slot);
+	data->info.transcript_format = ATTESTATION_SPDM_TRANSCRIPT_MESSAGES;
+	data->info.transcript_complete = false;
+
+out:
+	tio_info_clear(&info);
+	return ret;
+}
+
+static int tio_att_accept(struct attestation_spdm *spdm)
+{
+	struct tio_guest_tdi *gtdi = tio_att_to_gtdi(spdm);
+
+	struct pci_tsm *tsm __free(pci_tsm_unlock) = pci_tsm_trylock_association(&gtdi->ds.base_tsm);
+	if (IS_ERR(tsm))
+		return PTR_ERR(tsm);
+
+	return tio_guest_accept(gtdi->ds.base_tsm.pdev);
+}
+
+static const struct attestation_spdm_ops tio_att_ops = {
+	.role = ATTESTATION_SPDM_ROLE_GUEST,
+	.supported_objects = BIT(TIO_ATT_SLOT) |
+			     GENMASK(ATTESTATION_SPDM_OBJECTS - 1, ATTESTATION_SPDM_TRANSCRIPT),
+	.binding_format = CTLV_ATTESTATION_SPDM_EVIDENCE_VENDOR_FORMAT_SEV_TIO_BINDING,
+	.supported_slots = BIT(TIO_ATT_SLOT),
+	.collect = tio_att_collect,
+	.accept = tio_att_accept,
+};
+
+static int tio_att_register(struct tio_guest_tdi *gtdi)
+{
+	struct tio_guest_att *att;
+	int ret;
+
+	att = attestation_spdm_alloc(&gtdi->ds.base_tsm.pdev->dev, &tio_att_ops,
+				     struct tio_guest_att, spdm);
+	if (IS_ERR(att))
+		return PTR_ERR(att);
+
+	att->gtdi = gtdi;
+	ret = attestation_register(&att->spdm.att);
+	if (ret) {
+		attestation_put(&att->spdm.att);
+		return ret;
+	}
+
+	gtdi->att = att;
+
+	return 0;
+}
+
+static void tio_att_unregister(struct tio_guest_tdi *gtdi)
+{
+	struct tio_guest_att *att = gtdi->att;
+
+	if (!att)
+		return;
+
+	/* Waits for running operations, none of them runs after this */
+	attestation_spdm_unregister(&att->spdm);
+	attestation_put(&att->spdm.att);
+	gtdi->att = NULL;
+}
+
 static struct pci_tsm *sev_guest_lock(struct tsm_dev *tsmdev, struct pci_dev *pdev)
 {
 	struct tio_guest_tdi *gtdi __free(kfree) = kzalloc(sizeof(*gtdi), GFP_KERNEL);
@@ -608,6 +834,14 @@ static struct pci_tsm *sev_guest_lock(struct tsm_dev *tsmdev, struct pci_dev *pd
 
 	gtdi->tdi_id = tdi_id;
 
+	/* Evidence is available to the userspace from now on */
+	rc = tio_att_register(gtdi);
+	if (rc) {
+		tio_blob_clear(&gtdi->report);
+		sev_tio_op(ghcb_tio_sbdfn(pdev), SVM_VMGEXIT_SEV_TIO_OP_UNBIND, &fw_err, NULL);
+		return ERR_PTR(rc);
+	}
+
 	return &no_free_ptr(gtdi)->ds.base_tsm;
 }
 
@@ -617,6 +851,9 @@ static void sev_guest_unlock(struct pci_tsm *tsm)
 	struct tio_guest_tdi *gtdi = pdev_to_tdi(pdev);
 	struct sev_tio_guest *tio = gtdi->tio;
 	u64 fw_err = 0;
+
+	/* No evidence collection or acceptance past this point */
+	tio_att_unregister(gtdi);
 
 	tio_tdi_mmio_invalidate(pdev, tio, gtdi->tdi_id);
 
@@ -633,11 +870,11 @@ static void sev_guest_unlock(struct pci_tsm *tsm)
 
 	sev_tio_op(ghcb_tio_sbdfn(pdev), SVM_VMGEXIT_SEV_TIO_OP_UNBIND, &fw_err, NULL);
 
-	tio_report_clear(&gtdi->report);
+	tio_blob_clear(&gtdi->report);
 	kvfree(tsm);
 }
 
-int sev_tio_guest_accept(struct pci_dev *pdev)
+static int tio_guest_accept(struct pci_dev *pdev)
 {
 	struct tio_guest_tdi *gtdi = pdev_to_tdi(pdev);
 	struct sev_tio_guest *tio = gtdi->tio;
@@ -679,8 +916,6 @@ stop_tdi:
 	sev_tio_op(ghcb_tio_sbdfn(pdev), SVM_VMGEXIT_SEV_TIO_OP_STOP, &fw_err, NULL);
 	return ret;
 }
-EXPORT_SYMBOL_GPL(sev_tio_guest_accept);
-
 static int sev_guest_enable_dma(struct pci_dev *pdev)
 {
 	struct tio_guest_tdi *gtdi = pdev_to_tdi(pdev);
@@ -740,5 +975,7 @@ void sev_tio_guest_unregister(struct tsm_dev *tsmdev)
 }
 EXPORT_SYMBOL_GPL(sev_tio_guest_unregister);
 
+MODULE_IMPORT_NS("ATTESTATION");
+MODULE_IMPORT_NS("CTLV");
 MODULE_DESCRIPTION("AMD SEV-TIO guest TSM driver");
 MODULE_LICENSE("GPL");
