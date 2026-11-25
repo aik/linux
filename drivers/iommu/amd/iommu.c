@@ -32,6 +32,7 @@
 #include <linux/irqdomain.h>
 #include <linux/percpu.h>
 #include <linux/cc_platform.h>
+#include <asm/sev.h>
 #include <asm/irq_remapping.h>
 #include <asm/io_apic.h>
 #include <asm/apic.h>
@@ -2200,6 +2201,15 @@ static void set_dte_entry(struct amd_iommu *iommu,
 	else
 		WARN_ON(true);
 
+	if (dev_data->tsm_enabled) {
+		/*
+		 * The secure world's DTE (sDTE) is managed by the PSP, adjust the
+		 * DTE to match it: do not use the DomainID and set DTE[96].
+		 */
+		new.data[1] &= ~DTE_DOMID_MASK;
+		new.data[1] |= DTE_FLAG_IOTLB;
+	}
+
 	amd_iommu_update_dte(iommu, dev_data, &new);
 
 	/*
@@ -2945,6 +2955,7 @@ static int blocked_domain_attach_device(struct iommu_domain *domain,
 	if (ret)
 		return ret;
 
+	dev_data->tsm_enabled = false;
 	if (dev_data->domain)
 		detach_device(dev);
 
@@ -3252,6 +3263,103 @@ static bool amd_iommu_enforce_cache_coherency(struct iommu_domain *domain)
 	/* IOMMU_PTE_FC is always set */
 	return true;
 }
+
+#ifdef CONFIG_KVM_AMD_SEV
+struct rmp_smash_args {
+	bool cut;
+};
+
+/*
+ * The IO page size has to be either greater or equal to 2MB if the
+ * corresponding RMP entry is 2MB, or smaller than 2MB if the RMP entry is 4K.
+ * Cut the IO pages which are too big for the RMP.
+ */
+static int amd_iommu_domain_ops_for_each_rmp_smash_fn(struct iommu_domain *domain, void *arg,
+						      dma_addr_t iova, u64 pte, size_t size,
+						      bool leaf, u64 *ppte)
+{
+	struct pt_iommu *iommu_table = container_of(domain, struct pt_iommu, domain);
+	struct rmp_smash_args *args = arg;
+	bool assigned;
+	int ret, level;
+
+	if (!leaf)
+		return 0;
+
+	/* Pages outside of the RMP (for example, MMIO) are not checked */
+	ret = snp_lookup_rmpentry((pte & PM_ADDR_MASK) >> PAGE_SHIFT, &assigned, &level);
+	if (ret || !assigned)
+		return 0;
+
+	if (level == PG_LEVEL_2M && size < SZ_2M) {
+		/* PSMASH is needed here but that is up to KVM to handle */
+		pr_warn_ratelimited("RMP size mismatch (RMP is 2M): iova=%llx pte=%llx size=%zx\n",
+				    (u64)iova, pte, size);
+		return 0;
+	}
+
+	if (level == PG_LEVEL_4K && size >= SZ_2M) {
+		ret = iommu_table->ops->cut_mapping(iommu_table, iova + SZ_4K, GFP_KERNEL);
+		if (ret) {
+			pr_err("Failed to cut IO page at %llx (size %zx), ret=%d\n",
+			       (u64)(iova + SZ_4K), size, ret);
+			return ret;
+		}
+		args->cut = true;
+	}
+
+	return 0;
+}
+
+/**
+ * amd_iommu_tsm_enable - switch the device DTE to match the secure world's DTE
+ * @dev: device which is about to be bound to a TDI
+ *
+ * When the PSP manages the secure DTE (sDTE) of the device, the host DTE has to
+ * match it. Update the DTE and make the IO page table consistent with the RMP:
+ * walk the table and cut IO pages which are larger than the matching RMP pages.
+ *
+ * The DTE stays this way until the device is attached to the blocked domain.
+ *
+ * Context: The device must be attached to a domain, the iommu group mutex is held.
+ * Return: 0 on success or a negative errno.
+ */
+int amd_iommu_tsm_enable(struct device *dev)
+{
+	struct iommu_dev_data *dev_data = dev_iommu_priv_get(dev);
+	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
+	struct rmp_smash_args args;
+	int ret;
+
+	if (!dev_data || !domain)
+		return -EINVAL;
+
+	iommu_group_mutex_assert(dev);
+
+	if (dev_data->tsm_enabled)
+		return 0;
+
+	dev_data->tsm_enabled = true;
+	/* Always set DTE, either to match sDTE or ignore, but never clear */
+	dev_update_dte(dev_data, true);
+
+	/* No IO page table to check, e.g. identity domain */
+	if (!domain->ops->for_each)
+		return 0;
+
+	/*
+	 * A cut IO page may leave pages which are still too big, repeat until
+	 * there is nothing left to cut.
+	 */
+	do {
+		args.cut = false;
+		ret = iommu_for_each(domain, amd_iommu_domain_ops_for_each_rmp_smash_fn, &args);
+	} while (!ret && args.cut);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(amd_iommu_tsm_enable);
+#endif /* CONFIG_KVM_AMD_SEV */
 
 const struct iommu_ops amd_iommu_ops = {
 	.capable = amd_iommu_capable,
