@@ -467,7 +467,12 @@ void sev_tio_host_uninit(void)
 
 	host = tsm_dev_to_tio_host(tsmdev);
 
-	tsm_unregister(tsmdev);
+	/* The TSM device might still be in use so leak @host on failure */
+	if (WARN_ON(tsm_unregister(tsmdev))) {
+		put_device(&tsmdev->dev);
+		return;
+	}
+
 	put_device(&tsmdev->dev);
 	kfree(host);
 }
