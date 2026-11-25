@@ -2,7 +2,9 @@
 
 // Interface to CCP/SEV-TIO for generic PCIe TDISP module
 
+#include <linux/attestation-spdm.h>
 #include <linux/pci.h>
+#include <linux/sev-tio-evidence.h>
 #include <linux/device.h>
 #include <linux/tsm.h>
 #include <linux/pci-doe.h>
@@ -11,6 +13,7 @@
 
 #include <linux/psp.h>
 #include <linux/psp-sev.h>
+#include <uapi/ctlv/ctlv_attestation_spdm_gen.h>
 
 #include <asm/sev-common.h>
 #include <asm/sev.h>
@@ -18,6 +21,8 @@
 #include "sev-dev-tio.h"
 
 MODULE_IMPORT_NS("PCI_IDE");
+MODULE_IMPORT_NS("ATTESTATION");
+MODULE_IMPORT_NS("CTLV");
 
 #define pdev_to_tio_dsm(pdev)	(container_of((pdev)->tsm, struct tio_dsm, tsm.base_tsm))
 
@@ -201,6 +206,31 @@ static int stream_alloc(struct pci_dev *pdev, struct pci_ide **ide,
 	return 0;
 }
 
+static void tio_dobj_free(struct tio_dobj *obj)
+{
+	kfree(obj->data);
+	obj->data = NULL;
+	obj->len = 0;
+}
+
+/* Takes the ownership of @data */
+static void tio_dobj_replace(struct tio_dobj *obj, void *data, size_t len)
+{
+	kfree(obj->data);
+	obj->data = data;
+	obj->len = len;
+}
+
+static void dsm_evidence_free(struct tio_dsm *dsm)
+{
+	tio_dobj_free(&dsm->certs);
+	tio_dobj_free(&dsm->meas);
+	tio_dobj_free(&dsm->report);
+	dsm->meas_log = false;
+}
+
+static void dsm_att_unregister(struct tio_dsm *dsm);
+
 static struct pci_tsm *tio_pf0_probe(struct pci_dev *pdev, struct tsm_dev *tsmdev)
 {
 	struct tio_dsm *dsm __free(kfree) = kzalloc_obj(*dsm);
@@ -248,6 +278,8 @@ static void dsm_remove(struct pci_tsm *tsm)
 	if (is_pci_tsm_pf0(pdev)) {
 		struct tio_dsm *dsm = container_of(tsm, struct tio_dsm, tsm.base_tsm);
 
+		dsm_att_unregister(dsm);
+		dsm_evidence_free(dsm);
 		pci_tsm_pf0_destructor(&dsm->tsm);
 		kfree(dsm);
 	}
@@ -278,58 +310,11 @@ static int dsm_create(struct tio_dsm *dsm)
 	return sev_tio_dev_create(&dsm->data, device_id, root_port_id, segment_id);
 }
 
-static int dsm_connect(struct pci_dev *pdev)
-{
-	struct tio_dsm *dsm = pdev_to_tio_dsm(pdev);
-	struct tsm_dsm_tio *dev_data = &dsm->data;
-	u8 ids[TIO_IDE_MAX_TC];
-	u8 tc_mask;
-	int ret;
+#define dsm_to_pdev(dsm)	((dsm)->tsm.base_tsm.pdev)
 
-	if (pci_find_doe_mailbox(pdev, PCI_VENDOR_ID_PCI_SIG,
-				 PCI_DOE_FEATURE_SSESSION) != dsm->tsm.doe_mb) {
-		pci_err(pdev, "CMA DOE MB must support SSESSION\n");
-		return -EFAULT;
-	}
-
-	ret = stream_alloc(pdev, dev_data->ide, 0);
-	if (ret)
-		return ret;
-
-	ret = dsm_create(dsm);
-	if (ret)
-		goto ide_free_exit;
-
-	tc_mask = streams_setup(dev_data->ide, ids);
-
-	ret = sev_tio_dev_connect(dev_data, tc_mask, ids, dev_data->cert_slot);
-	ret = sev_tio_spdm_cmd(dsm, ret);
-	if (ret)
-		goto free_exit;
-
-	streams_enable(dev_data->ide);
-
-	ret = streams_register(dev_data->ide);
-	if (ret)
-		goto free_exit;
-
-	return 0;
-
-free_exit:
-	sev_tio_dev_reclaim(dev_data);
-
-	streams_disable(dev_data->ide);
-ide_free_exit:
-
-	streams_teardown(dev_data->ide);
-
-	return ret;
-}
-
-static void dsm_disconnect(struct pci_dev *pdev)
+static void dsm_conn_down(struct tio_dsm *dsm)
 {
 	bool force = SYSTEM_HALT <= system_state && system_state <= SYSTEM_RESTART;
-	struct tio_dsm *dsm = pdev_to_tio_dsm(pdev);
 	struct tsm_dsm_tio *dev_data = &dsm->data;
 	int ret;
 
@@ -343,8 +328,476 @@ static void dsm_disconnect(struct pci_dev *pdev)
 	sev_tio_dev_reclaim(dev_data);
 
 	streams_disable(dev_data->ide);
-	streams_unregister(dev_data->ide);
+	if (dsm->accepted)
+		streams_unregister(dev_data->ide);
 	streams_teardown(dev_data->ide);
+
+	dsm->connected = false;
+	dsm->accepted = false;
+	dsm_evidence_free(dsm);
+}
+
+static int dsm_measure(struct tio_dsm *dsm, const u8 nonce[32])
+{
+	struct tsm_dsm_tio *dev_data = &dsm->data;
+	size_t len;
+	void *buf;
+	u8 type;
+	int ret;
+
+	ret = sev_tio_dev_measurements(dev_data, nonce);
+	ret = sev_tio_spdm_cmd(dsm, ret);
+	if (ret)
+		return ret;
+
+	ret = sev_tio_save_output(dev_data, SPDM_DOBJ_ID_MEASUREMENT, &type, &buf, &len);
+	if (ret)
+		return ret;
+
+	tio_dobj_replace(&dsm->meas, buf, len);
+	dsm->meas_log = type == TIO_SPDM_MEASUREMENTS_LOG;
+
+	return 0;
+}
+
+static int dsm_get_certs(struct tio_dsm *dsm)
+{
+	struct tsm_dsm_tio *dev_data = &dsm->data;
+	size_t len;
+	void *buf;
+	u8 type;
+	int ret;
+
+	/* DEV_CONNECT normally returns the certificates, ask for them if it did not */
+	ret = sev_tio_save_output(dev_data, SPDM_DOBJ_ID_CERTIFICATE, &type, &buf, &len);
+	if (ret == -ENOENT) {
+		ret = sev_tio_dev_certificates(dev_data);
+		ret = sev_tio_spdm_cmd(dsm, ret);
+		if (ret)
+			return ret;
+
+		ret = sev_tio_save_output(dev_data, SPDM_DOBJ_ID_CERTIFICATE, &type, &buf, &len);
+	}
+	if (ret)
+		return ret;
+
+	tio_dobj_replace(&dsm->certs, buf, len);
+
+	return 0;
+}
+
+/* Establish the SPDM session with the device but do not enable IDE yet */
+static int dsm_conn_up(struct tio_dsm *dsm, unsigned int slot)
+{
+	static const u8 zero_nonce[32] = {};
+	struct pci_dev *pdev = dsm_to_pdev(dsm);
+	struct tsm_dsm_tio *dev_data = &dsm->data;
+	u8 ids[TIO_IDE_MAX_TC];
+	u8 tc_mask;
+	int ret;
+
+	if (dsm->connected)
+		return -EBUSY;
+
+	ret = stream_alloc(pdev, dev_data->ide, 0);
+	if (ret)
+		return ret;
+
+	ret = dsm_create(dsm);
+	if (ret)
+		goto ide_free_exit;
+
+	tc_mask = streams_setup(dev_data->ide, ids);
+
+	dev_data->cert_slot = slot;
+	ret = sev_tio_dev_connect(dev_data, tc_mask, ids, dev_data->cert_slot);
+	ret = sev_tio_spdm_cmd(dsm, ret);
+	if (ret)
+		goto free_exit;
+
+	ret = dsm_get_certs(dsm);
+	if (ret)
+		goto free_exit;
+
+	/* Measurements without a nonce, to have something to put to the transcript */
+	ret = dsm_measure(dsm, zero_nonce);
+	if (ret)
+		goto free_exit;
+
+	dsm->connected = true;
+
+	return 0;
+
+free_exit:
+	sev_tio_dev_reclaim(dev_data);
+
+	streams_disable(dev_data->ide);
+	dsm_evidence_free(dsm);
+ide_free_exit:
+
+	streams_teardown(dev_data->ide);
+
+	return ret;
+}
+
+/* Let the device use the link: enable IDE and allow the device assignment */
+static int dsm_conn_accept(struct tio_dsm *dsm)
+{
+	struct tsm_dsm_tio *dev_data = &dsm->data;
+	int ret;
+
+	if (!dsm->connected)
+		return -ENODEV;
+
+	ret = streams_enable(dev_data->ide);
+	if (ret)
+		goto disable;
+
+	ret = streams_register(dev_data->ide);
+	if (ret)
+		goto disable;
+
+	dsm->accepted = true;
+	pci_tsm_set_ready(&dsm->tsm, true);
+
+	return 0;
+
+disable:
+	streams_disable(dev_data->ide);
+
+	return ret;
+}
+
+/*
+ * Attestation. Two endpoints are registered for the DSM on connect:
+ * - the host one authenticates the device (the PSP does DEV_CONNECT) and returns
+ *   the evidence of the host's session; accepting it enables IDE and the assignment;
+ * - the object service one gives the VMM the device certificates, fresh measurements
+ *   and the TDISP interface report of the bound TDI to pass on to the guest.
+ */
+struct tio_dsm_att {
+	struct attestation_spdm spdm; /* First */
+	struct tio_dsm *dsm;
+};
+
+#define tio_att_to_dsm(s)	(container_of((s), struct tio_dsm_att, spdm)->dsm)
+
+/* Operations of the endpoints cannot wait for the locks, disconnect waits for them */
+static void dsm_att_unlock(struct tio_dsm *dsm)
+{
+	mutex_unlock(&dsm->tsm.lock);
+	pci_tsm_unlock_association(&dsm->tsm.base_tsm);
+}
+
+static int dsm_att_lock(struct tio_dsm *dsm)
+{
+	struct pci_tsm *tsm = pci_tsm_trylock_association(&dsm->tsm.base_tsm);
+
+	if (IS_ERR(tsm))
+		return PTR_ERR(tsm);
+
+	if (!mutex_trylock(&dsm->tsm.lock)) {
+		pci_tsm_unlock_association(tsm);
+		return -EAGAIN;
+	}
+
+	if (dsm->tsm.removing) {
+		dsm_att_unlock(dsm);
+		return -ENODEV;
+	}
+
+	return 0;
+}
+
+/* Puts the device certificates and the measurements to the endpoint data */
+static int dsm_att_put_evidence(struct tio_dsm *dsm, struct attestation_spdm_data *data)
+{
+	int ret;
+
+	if (dsm->certs.data) {
+		const u8 *der;
+		size_t der_len;
+
+		ret = sev_tio_certs_to_der(dsm->certs.data, dsm->certs.len, &der, &der_len);
+		if (ret)
+			return ret;
+
+		ret = attestation_spdm_object_set(data, dsm->data.cert_slot, der, der_len);
+		if (ret)
+			return ret;
+	}
+
+	if (dsm->meas.data) {
+		ret = attestation_spdm_object_set(data, ATTESTATION_SPDM_MEASUREMENTS,
+						  dsm->meas.data, dsm->meas.len);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+static int dsm_att_authenticate(struct attestation_spdm *spdm, unsigned int slot,
+				struct attestation_spdm_data *data)
+{
+	struct tio_dsm *dsm = tio_att_to_dsm(spdm);
+	int ret;
+
+	ret = dsm_att_lock(dsm);
+	if (ret)
+		return ret;
+
+	ret = dsm_conn_up(dsm, slot);
+	if (ret)
+		goto out;
+
+	ret = dsm_att_put_evidence(dsm, data);
+	if (ret)
+		goto down;
+
+	if (dsm->meas.data) {
+		/*
+		 * The PSP offers no SPDM message transcript, the measurements are the only
+		 * record of the exchange which the PSP did so use it for the transcript too.
+		 */
+		ret = attestation_spdm_object_set(data, ATTESTATION_SPDM_TRANSCRIPT,
+						  dsm->meas.data, dsm->meas.len);
+		if (ret)
+			goto down;
+	}
+
+	data->info.authenticated_slots = BIT(slot);
+	data->info.transcript_format = ATTESTATION_SPDM_TRANSCRIPT_MESSAGES;
+	data->info.transcript_complete = false;
+	goto out;
+
+down:
+	dsm_conn_down(dsm);
+out:
+	dsm_att_unlock(dsm);
+
+	/* The object service data is of the old connection; the locks are not held */
+	if (!ret && dsm->obj_att)
+		attestation_spdm_invalidate(&dsm->obj_att->spdm);
+
+	return ret;
+}
+
+static int dsm_att_prepare_restart(struct attestation_spdm *spdm, bool acceptance_started)
+{
+	struct tio_dsm *dsm = tio_att_to_dsm(spdm);
+	int ret;
+
+	ret = dsm_att_lock(dsm);
+	if (ret)
+		return ret;
+
+	/* Devices are still using the link, do not pull it from under them */
+	if (dsm->tsm.dsm_context_users) {
+		ret = -EBUSY;
+		goto out;
+	}
+
+	if (dsm->connected) {
+		pci_tsm_set_ready(&dsm->tsm, false);
+		dsm_conn_down(dsm);
+	}
+out:
+	dsm_att_unlock(dsm);
+
+	return ret;
+}
+
+static int dsm_att_accept(struct attestation_spdm *spdm)
+{
+	struct tio_dsm *dsm = tio_att_to_dsm(spdm);
+	int ret;
+
+	ret = dsm_att_lock(dsm);
+	if (ret)
+		return ret;
+
+	ret = dsm_conn_accept(dsm);
+
+	dsm_att_unlock(dsm);
+
+	return ret;
+}
+
+static int dsm_att_collect_objects(struct attestation_spdm *spdm,
+				   const struct attestation_spdm_collection *request,
+				   struct attestation_spdm_data *data)
+{
+	struct tio_dsm *dsm = tio_att_to_dsm(spdm);
+	struct tsm_dsm_tio *dev_data = &dsm->data;
+	size_t len;
+	void *buf;
+	u8 type;
+	int ret;
+
+	ret = dsm_att_lock(dsm);
+	if (ret)
+		return ret;
+
+	if (!dsm->connected) {
+		ret = -ENODEV;
+		goto out;
+	}
+
+	/* The PSP uses the slot the session was set up with */
+	if (request->slot != dev_data->cert_slot) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	if (request->objects & BIT(ATTESTATION_SPDM_MEASUREMENTS)) {
+		ret = dsm_measure(dsm, request->nonce);
+		if (ret)
+			goto out;
+	}
+
+	if (request->objects & BIT(ATTESTATION_SPDM_REPORT)) {
+		if (!dsm->tdi) {
+			ret = -ENODEV;
+			goto out;
+		}
+
+		ret = sev_tio_tdi_report(dev_data, dsm->tdi);
+		ret = sev_tio_spdm_cmd(dsm, ret);
+		if (ret)
+			goto out;
+
+		ret = sev_tio_save_output(dev_data, SPDM_DOBJ_ID_REPORT, &type, &buf, &len);
+		if (ret)
+			goto out;
+
+		tio_dobj_replace(&dsm->report, buf, len);
+	}
+
+	/* The result replaces what was published, so always give all that is known */
+	ret = dsm_att_put_evidence(dsm, data);
+	if (ret)
+		goto out;
+
+	if (dsm->report.data)
+		ret = attestation_spdm_object_set(data, ATTESTATION_SPDM_REPORT, dsm->report.data,
+						  dsm->report.len);
+out:
+	dsm_att_unlock(dsm);
+
+	return ret;
+}
+
+#define DSM_ATT_SLOTS		0xff
+#define DSM_ATT_HOST_OBJECTS	(DSM_ATT_SLOTS | BIT(ATTESTATION_SPDM_TRANSCRIPT) | \
+				 BIT(ATTESTATION_SPDM_MEASUREMENTS))
+#define DSM_ATT_OBJSVC_OBJECTS	(DSM_ATT_SLOTS | BIT(ATTESTATION_SPDM_MEASUREMENTS) | \
+				 BIT(ATTESTATION_SPDM_REPORT))
+
+static const struct attestation_spdm_ops dsm_att_host_ops = {
+	.role = ATTESTATION_SPDM_ROLE_HOST,
+	.supported_objects = DSM_ATT_HOST_OBJECTS,
+	.supported_slots = DSM_ATT_SLOTS,
+	.prepare_restart = dsm_att_prepare_restart,
+	.authenticate = dsm_att_authenticate,
+	.accept = dsm_att_accept,
+};
+
+static const struct attestation_spdm_ops dsm_att_objsvc_ops = {
+	.role = ATTESTATION_SPDM_ROLE_OBJECT_SERVICE,
+	.supported_objects = DSM_ATT_OBJSVC_OBJECTS,
+	.supported_slots = DSM_ATT_SLOTS,
+	.collect_objects = dsm_att_collect_objects,
+};
+
+static struct tio_dsm_att *dsm_att_create(struct tio_dsm *dsm,
+					  const struct attestation_spdm_ops *ops)
+{
+	struct tio_dsm_att *att;
+	int ret;
+
+	att = attestation_spdm_alloc(&dsm_to_pdev(dsm)->dev, ops, struct tio_dsm_att, spdm);
+	if (IS_ERR(att))
+		return att;
+
+	att->dsm = dsm;
+	ret = attestation_register(&att->spdm.att);
+	if (ret) {
+		attestation_put(&att->spdm.att);
+		return ERR_PTR(ret);
+	}
+
+	return att;
+}
+
+static void dsm_att_destroy(struct tio_dsm_att **attp)
+{
+	struct tio_dsm_att *att = *attp;
+
+	if (!att)
+		return;
+
+	/* Waits for running operations, none runs afterwards */
+	attestation_spdm_unregister(&att->spdm);
+	attestation_put(&att->spdm.att);
+	*attp = NULL;
+}
+
+static int dsm_att_register(struct tio_dsm *dsm)
+{
+	struct tio_dsm_att *att;
+
+	att = dsm_att_create(dsm, &dsm_att_host_ops);
+	if (IS_ERR(att))
+		return PTR_ERR(att);
+
+	dsm->host_att = att;
+
+	att = dsm_att_create(dsm, &dsm_att_objsvc_ops);
+	if (IS_ERR(att)) {
+		dsm_att_destroy(&dsm->host_att);
+		return PTR_ERR(att);
+	}
+
+	dsm->obj_att = att;
+
+	return 0;
+}
+
+static void dsm_att_unregister(struct tio_dsm *dsm)
+{
+	/* The host one first: its operations invalidate the object service */
+	dsm_att_destroy(&dsm->host_att);
+	dsm_att_destroy(&dsm->obj_att);
+}
+/*
+ * connect() only makes the device known to the attestation: the SPDM session is set up
+ * by authenticate and IDE is enabled by accept of the host endpoint.
+ */
+static int dsm_connect(struct pci_dev *pdev)
+{
+	struct tio_dsm *dsm = pdev_to_tio_dsm(pdev);
+
+	if (pci_find_doe_mailbox(pdev, PCI_VENDOR_ID_PCI_SIG,
+				 PCI_DOE_FEATURE_SSESSION) != dsm->tsm.doe_mb) {
+		pci_err(pdev, "CMA DOE MB must support SSESSION\n");
+		return -EFAULT;
+	}
+
+	/* The device cannot be assigned until its evidence is accepted */
+	pci_tsm_set_ready(&dsm->tsm, false);
+
+	return dsm_att_register(dsm);
+}
+
+static void dsm_disconnect(struct pci_dev *pdev)
+{
+	struct tio_dsm *dsm = pdev_to_tio_dsm(pdev);
+
+	dsm_att_unregister(dsm);
+
+	if (dsm->connected)
+		dsm_conn_down(dsm);
 }
 
 static const struct pci_tsm_ops sev_tsm_ops = {

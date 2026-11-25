@@ -839,6 +839,73 @@ static int sla_expand(struct sla_addr_t *sla, size_t *len)
 	return 0;
 }
 
+/**
+ * sev_tio_save_output() - Copy a data object out of the output buffer
+ * @dev_data: device context whose output buffer was written by a completed command
+ * @dobjid: expected data object, SPDM_DOBJ_ID_{CERTIFICATE,MEASUREMENT,REPORT}
+ * @type: set to the data object type (TIO_SPDM_xxx)
+ * @data: set to a kmalloc'd copy of the payload, to be freed by the caller
+ * @len: set to the payload length
+ *
+ * Return: 0 on success, -ENOENT if the output holds no such data object.
+ */
+int sev_tio_save_output(struct tsm_dsm_tio *dev_data, u32 dobjid, u8 *type, void **data,
+			size_t *len)
+{
+	struct sla_buffer_hdr *buf;
+	struct spdm_dobj_hdr *hdr;
+	size_t hdr_sz, plen;
+	int ret = -ENOENT;
+	void *copy;
+
+	if (dobjid != SPDM_DOBJ_ID_CERTIFICATE && dobjid != SPDM_DOBJ_ID_MEASUREMENT &&
+	    dobjid != SPDM_DOBJ_ID_REPORT)
+		return -EINVAL;
+
+	buf = sla_buffer_map(dev_data->output);
+	if (!buf)
+		return -ENOMEM;
+
+	hdr = sla_to_dobj_hdr_check(buf, dobjid);
+	if (!hdr)
+		goto unmap;
+
+	hdr_sz = SPDM_DOBJ_HDR_SIZE(hdr);
+	/* The output is written by the firmware but do not read beyond what was allocated */
+	if (hdr->length <= hdr_sz ||
+	    hdr->length > dev_data->output_len - sizeof(struct sla_buffer_hdr)) {
+		ret = -EPROTO;
+		goto unmap;
+	}
+
+	plen = hdr->length - hdr_sz;
+	copy = kmemdup(SPDM_DOBJ_DATA(hdr), plen, GFP_KERNEL);
+	if (!copy) {
+		ret = -ENOMEM;
+		goto unmap;
+	}
+
+	switch (dobjid) {
+	case SPDM_DOBJ_ID_CERTIFICATE:
+		*type = ((struct spdm_dobj_hdr_cert *)hdr)->type;
+		break;
+	case SPDM_DOBJ_ID_MEASUREMENT:
+		*type = ((struct spdm_dobj_hdr_meas *)hdr)->type;
+		break;
+	default:
+		*type = ((struct spdm_dobj_hdr_report *)hdr)->type;
+		break;
+	}
+	*data = copy;
+	*len = plen;
+	ret = 0;
+
+unmap:
+	sla_buffer_unmap(dev_data->output, buf);
+
+	return ret;
+}
+
 static int sev_tio_do_cmd(int cmd, void *data, size_t data_len, int *psp_ret,
 			  struct tsm_dsm_tio *dev_data)
 {

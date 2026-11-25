@@ -53,10 +53,35 @@ struct tsm_dsm_tio {
 	struct pci_ide *ide[TIO_IDE_MAX_TC];
 };
 
+/* Data object payload saved from the output buffer of a PSP command */
+struct tio_dobj {
+	void *data;
+	size_t len;
+};
+
+struct tio_dsm_att;
+
 /* Describes TSM structure for PF0 pointed by pci_dev->tsm */
 struct tio_dsm {
 	struct pci_tsm_pf0 tsm;
 	struct tsm_dsm_tio data;
+
+	/* The PSP has an SPDM session with the device (DEV_CONNECT succeeded) */
+	bool connected;
+	/* IDE streams are enabled, the device is in use */
+	bool accepted;
+	/* Device evidence saved from PSP outputs */
+	struct tio_dobj certs;
+	struct tio_dobj meas;
+	/* @meas holds the measurements log (the exchange), not just the response */
+	bool meas_log;
+	struct tio_dobj report;
+	/* The TDI which TDI_REPORT is run on; set by the TDI bind code */
+	struct tsm_tdi_tio *tdi;
+
+	/* Attestation endpoints: authentication of the device, and object service for the VMM */
+	struct tio_dsm_att *host_att;
+	struct tio_dsm_att *obj_att;
 };
 
 /* Describes TIO TDI, the context is created by TIO_TDI_CREATE */
@@ -286,6 +311,8 @@ struct tio_host {
 #define tsm_dev_to_tio_host(tsmdev)	((struct tio_host *)dev_get_drvdata(&(tsmdev)->dev))
 
 int sev_tio_init(void *tio_status_page);
+int sev_tio_save_output(struct tsm_dsm_tio *dev_data, u32 dobjid, u8 *type, void **data,
+			size_t *len);
 int sev_tio_continue(struct tsm_dsm_tio *dev_data);
 
 int sev_tio_dev_create(struct tsm_dsm_tio *dev_data, u16 device_id, u16 root_port_id,
