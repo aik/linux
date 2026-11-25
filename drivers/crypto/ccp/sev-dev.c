@@ -1598,6 +1598,8 @@ static void sev_snp_register_verify_mitigation(struct sev_device *sev) { }
 static void sev_snp_unregister_verify_mitigation(struct sev_device *sev) { }
 #endif	// CONFIG_SYSFS
 
+static int __sev_snp_shutdown_locked(int *error, bool panic);
+
 static int __sev_snp_init_locked(int *error, unsigned int max_snp_asid)
 {
 	struct sev_data_range_list *snp_range_list __free(kfree) = NULL;
@@ -1717,8 +1719,18 @@ static int __sev_snp_init_locked(int *error, unsigned int max_snp_asid)
 	wbinvd_on_all_cpus();
 	rc = __sev_do_cmd_locked(SEV_CMD_SNP_DF_FLUSH, NULL, error);
 	if (rc) {
+		int shutdown_error = 0;
+
 		dev_err(sev->dev, "SEV-SNP: SNP_DF_FLUSH failed rc %d, error %#x\n",
 			rc, *error);
+
+		/*
+		 * Undo SNP_INIT_EX as the cleanup in the callers won't since
+		 * sev->snp_initialized is not set yet; not doing so makes
+		 * following SNP_INIT_EX calls fail.
+		 */
+		sev->snp_initialized = true;
+		__sev_snp_shutdown_locked(&shutdown_error, false);
 		return rc;
 	}
 
@@ -2365,10 +2377,8 @@ static int __sev_snp_shutdown_locked(int *error, bool panic)
 		 * version 1.53 and above are needed for kexec boot.
 		 */
 		ret = amd_iommu_snp_disable();
-		if (ret) {
+		if (ret)
 			dev_err(sev->dev, "SNP IOMMU shutdown failed\n");
-			return ret;
-		}
 	}
 
 	snp_leak_hv_fixed_pages();
