@@ -50,6 +50,12 @@ enum _ctlv_attestation_spdm_evidence_vendor_format {
 	CTLV_ATTESTATION_SPDM_EVIDENCE_VENDOR_FORMAT_CCA_BINDING = 7,
 	/* Raw caller nonce, whose binding is checked against signed measurements. */
 	CTLV_ATTESTATION_SPDM_EVIDENCE_VENDOR_FORMAT_NONCE = 8,
+	/*
+	 * AMD SEV-TIO device binding: the TIO_MSG_TDI_INFO_RSP structure that the PSP returned over
+	 * the secure guest request channel, without its authentication tag. It holds the TDI state,
+	 * the SPDM algorithms in use and the certificate, measurement and interface report digests.
+	 */
+	CTLV_ATTESTATION_SPDM_EVIDENCE_VENDOR_FORMAT_SEV_TIO_BINDING = 9,
 };
 
 /* enum spdm-status */
