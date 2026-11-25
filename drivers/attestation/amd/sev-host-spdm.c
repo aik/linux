@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: GPL-2.0-only
+
+// Attestation SPDM endpoints of the SEV-TIO host TSM
+
+#include <linux/attestation-spdm.h>
+#include <linux/module.h>
+#include <linux/pci.h>
+#include <linux/pci-tsm.h>
+#include <linux/sev-tio-evidence.h>
+#include <uapi/ctlv/ctlv_attestation_spdm_gen.h>
+
+#include "../../tsm/amd/sev-host.h"
+
+MODULE_IMPORT_NS("ATTESTATION");
+MODULE_IMPORT_NS("CTLV");
+
+#define tio_att_to_dsm(s)	(container_of((s), struct tio_dsm_att, spdm)->dsm)
+
+/* Operations of the endpoints cannot wait for the locks, disconnect waits for them */
+static void dsm_att_unlock(struct tio_dsm *dsm)
+{
+	mutex_unlock(&dsm->tsm.lock);
+	pci_tsm_unlock_association(&dsm->tsm.base_tsm);
+}
+
+static int dsm_att_lock(struct tio_dsm *dsm)
+{
+	struct pci_tsm *tsm = pci_tsm_trylock_association(&dsm->tsm.base_tsm);
+
+	if (IS_ERR(tsm))
+		return PTR_ERR(tsm);
+
+	if (!mutex_trylock(&dsm->tsm.lock)) {
+		pci_tsm_unlock_association(tsm);
+		return -EAGAIN;
+	}
+
+	if (dsm->tsm.removing) {
+		dsm_att_unlock(dsm);
+		return -ENODEV;
+	}
+
+	return 0;
+}
+
+/* Puts the device certificates and the measurements to the endpoint data */
+static int dsm_att_put_evidence(struct tio_dsm *dsm, struct attestation_spdm_data *data)
+{
+	int ret;
+
+	if (dsm->certs.data) {
+		const u8 *der;
+		size_t der_len;
+
+		ret = sev_tio_certs_to_der(dsm->certs.data, dsm->certs.len, &der, &der_len);
+		if (ret)
+			return ret;
+
+		ret = attestation_spdm_object_set(data, dsm->data.cert_slot, der, der_len);
+		if (ret)
+			return ret;
+	}
+
+	if (dsm->meas.data) {
+		ret = attestation_spdm_object_set(data, ATTESTATION_SPDM_MEASUREMENTS,
+						  dsm->meas.data, dsm->meas.len);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
+static int dsm_att_authenticate(struct attestation_spdm *spdm, unsigned int slot,
+				struct attestation_spdm_data *data)
+{
+	struct tio_dsm *dsm = tio_att_to_dsm(spdm);
+	int ret;
+
+	ret = dsm_att_lock(dsm);
+	if (ret)
+		return ret;
+
+	ret = dsm->ops->conn_up(dsm, slot);
+	if (ret)
+		goto out;
+
+	ret = dsm_att_put_evidence(dsm, data);
+	if (ret)
+		goto down;
+
+	if (dsm->meas.data) {
+		/*
+		 * The PSP offers no SPDM message transcript, the measurements are the only
+		 * record of the exchange which the PSP did so use it for the transcript too.
+		 */
+		ret = attestation_spdm_object_set(data, ATTESTATION_SPDM_TRANSCRIPT,
+						  dsm->meas.data, dsm->meas.len);
+		if (ret)
+			goto down;
+	}
+
+	data->info.authenticated_slots = BIT(slot);
+	data->info.transcript_format = ATTESTATION_SPDM_TRANSCRIPT_MESSAGES;
+	data->info.transcript_complete = false;
+	goto out;
+
+down:
+	dsm->ops->conn_down(dsm);
+out:
+	dsm_att_unlock(dsm);
+
+	/* The object service data is of the old connection; the locks are not held */
+	if (!ret && dsm->obj_att)
+		attestation_spdm_invalidate(&dsm->obj_att->spdm);
+
+	return ret;
+}
+
+static int dsm_att_prepare_restart(struct attestation_spdm *spdm, bool acceptance_started)
+{
+	struct tio_dsm *dsm = tio_att_to_dsm(spdm);
+	int ret;
+
+	ret = dsm_att_lock(dsm);
+	if (ret)
+		return ret;
+
+	/* Devices are still using the link, do not pull it from under them */
+	if (dsm->tsm.dsm_context_users) {
+		ret = -EBUSY;
+		goto out;
+	}
+
+	if (dsm->connected) {
+		pci_tsm_set_ready(&dsm->tsm, false);
+		dsm->ops->conn_down(dsm);
+	}
+out:
+	dsm_att_unlock(dsm);
+
+	return ret;
+}
+
+static int dsm_att_accept(struct attestation_spdm *spdm)
+{
+	struct tio_dsm *dsm = tio_att_to_dsm(spdm);
+	int ret;
+
+	ret = dsm_att_lock(dsm);
+	if (ret)
+		return ret;
+
+	ret = dsm->ops->conn_accept(dsm);
+
+	dsm_att_unlock(dsm);
+
+	return ret;
+}
+
+static int dsm_att_collect_objects(struct attestation_spdm *spdm,
+				   const struct attestation_spdm_collection *request,
+				   struct attestation_spdm_data *data)
+{
+	struct tio_dsm *dsm = tio_att_to_dsm(spdm);
+	struct tio_dsm_data *dev_data = &dsm->data;
+	int ret;
+
+	ret = dsm_att_lock(dsm);
+	if (ret)
+		return ret;
+
+	if (!dsm->connected) {
+		ret = -ENODEV;
+		goto out;
+	}
+
+	/* The PSP uses the slot the session was set up with */
+	if (request->slot != dev_data->cert_slot) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	if (request->objects & BIT(ATTESTATION_SPDM_MEASUREMENTS)) {
+		ret = dsm->ops->measure(dsm, request->nonce);
+		if (ret)
+			goto out;
+	}
+
+	if (request->objects & BIT(ATTESTATION_SPDM_REPORT)) {
+		if (!dsm->tdi) {
+			ret = -ENODEV;
+			goto out;
+		}
+
+		ret = dsm->ops->tdi_report(dsm);
+		if (ret)
+			goto out;
+	}
+
+	/* The result replaces what was published, so always give all that is known */
+	ret = dsm_att_put_evidence(dsm, data);
+	if (ret)
+		goto out;
+
+	if (dsm->report.data)
+		ret = attestation_spdm_object_set(data, ATTESTATION_SPDM_REPORT, dsm->report.data,
+						  dsm->report.len);
+out:
+	dsm_att_unlock(dsm);
+
+	return ret;
+}
+
+#define DSM_ATT_SLOTS		0xff
+#define DSM_ATT_HOST_OBJECTS	(DSM_ATT_SLOTS | BIT(ATTESTATION_SPDM_TRANSCRIPT) | \
+				 BIT(ATTESTATION_SPDM_MEASUREMENTS))
+#define DSM_ATT_OBJSVC_OBJECTS	(DSM_ATT_SLOTS | BIT(ATTESTATION_SPDM_MEASUREMENTS) | \
+				 BIT(ATTESTATION_SPDM_REPORT))
+
+static const struct attestation_spdm_ops dsm_att_host_ops = {
+	.role = ATTESTATION_SPDM_ROLE_HOST,
+	.supported_objects = DSM_ATT_HOST_OBJECTS,
+	.supported_slots = DSM_ATT_SLOTS,
+	.prepare_restart = dsm_att_prepare_restart,
+	.authenticate = dsm_att_authenticate,
+	.accept = dsm_att_accept,
+};
+
+static const struct attestation_spdm_ops dsm_att_objsvc_ops = {
+	.role = ATTESTATION_SPDM_ROLE_OBJECT_SERVICE,
+	.supported_objects = DSM_ATT_OBJSVC_OBJECTS,
+	.supported_slots = DSM_ATT_SLOTS,
+	.collect_objects = dsm_att_collect_objects,
+};
+
+static struct tio_dsm_att *dsm_att_create(struct tio_dsm *dsm,
+					  const struct attestation_spdm_ops *ops)
+{
+	struct tio_dsm_att *att;
+	int ret;
+
+	att = attestation_spdm_alloc(&dsm_to_pdev(dsm)->dev, ops, struct tio_dsm_att, spdm);
+	if (IS_ERR(att))
+		return att;
+
+	att->dsm = dsm;
+	ret = attestation_register(&att->spdm.att);
+	if (ret) {
+		attestation_put(&att->spdm.att);
+		return ERR_PTR(ret);
+	}
+
+	return att;
+}
+
+static void dsm_att_destroy(struct tio_dsm_att **attp)
+{
+	struct tio_dsm_att *att = *attp;
+
+	if (!att)
+		return;
+
+	/* Waits for running operations, none runs afterwards */
+	attestation_spdm_unregister(&att->spdm);
+	attestation_put(&att->spdm.att);
+	*attp = NULL;
+}
+
+int dsm_att_register(struct tio_dsm *dsm)
+{
+	struct tio_dsm_att *att;
+
+	att = dsm_att_create(dsm, &dsm_att_host_ops);
+	if (IS_ERR(att))
+		return PTR_ERR(att);
+
+	dsm->host_att = att;
+
+	att = dsm_att_create(dsm, &dsm_att_objsvc_ops);
+	if (IS_ERR(att)) {
+		dsm_att_destroy(&dsm->host_att);
+		return PTR_ERR(att);
+	}
+
+	dsm->obj_att = att;
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(dsm_att_register);
+
+void dsm_att_unregister(struct tio_dsm *dsm)
+{
+	/* The host one first: its operations invalidate the object service */
+	dsm_att_destroy(&dsm->host_att);
+	dsm_att_destroy(&dsm->obj_att);
+}
+EXPORT_SYMBOL_GPL(dsm_att_unregister);
+
+MODULE_DESCRIPTION("AMD SEV-TIO host attestation SPDM endpoints");
+MODULE_LICENSE("GPL");

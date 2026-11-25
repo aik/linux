@@ -2,6 +2,7 @@
 #ifndef __PSP_SEV_TIO_H__
 #define __PSP_SEV_TIO_H__
 
+#include <linux/attestation-spdm.h>
 #include <linux/pci-tsm.h>
 #include <linux/pci-ide.h>
 #include <linux/tsm.h>
@@ -53,10 +54,53 @@ struct tio_dsm_data {
 	struct pci_ide *ide[TIO_IDE_MAX_TC];
 };
 
+/* Data object payload saved from the output buffer of a PSP command */
+struct tio_dobj {
+	void *data;
+	size_t len;
+};
+
+struct tio_dsm_att;
+struct tio_dsm;
+
+/*
+ * What the attestation SPDM endpoints (the sev-host-spdm module) need from the TSM
+ * (the sev-host-tio module), all are called with the DSM locked (dsm_att_lock()).
+ */
+struct tio_dsm_ops {
+	/* Establishes the SPDM session with the device, IDE is not enabled yet */
+	int (*conn_up)(struct tio_dsm *dsm, unsigned int slot);
+	void (*conn_down)(struct tio_dsm *dsm);
+	/* Lets the device use the link: enables IDE and allows the device assignment */
+	int (*conn_accept)(struct tio_dsm *dsm);
+	/* Refreshes the measurements (tio_dsm::meas) for @nonce */
+	int (*measure)(struct tio_dsm *dsm, const u8 nonce[32]);
+	/* Refreshes the TDISP interface report of the bound TDI (tio_dsm::report) */
+	int (*tdi_report)(struct tio_dsm *dsm);
+};
+
 /* Describes TSM structure for PF0 pointed by pci_dev->tsm */
 struct tio_dsm {
 	struct pci_tsm_pf0 tsm;
 	struct tio_dsm_data data;
+	const struct tio_dsm_ops *ops;
+
+	/* The PSP has an SPDM session with the device (DEV_CONNECT succeeded) */
+	bool connected;
+	/* IDE streams are enabled, the device is in use */
+	bool accepted;
+	/* Device evidence saved from PSP outputs */
+	struct tio_dobj certs;
+	struct tio_dobj meas;
+	/* @meas holds the measurements log (the exchange), not just the response */
+	bool meas_log;
+	struct tio_dobj report;
+	/* The TDI which TDI_REPORT is run on; set by the TDI bind code */
+	struct tio_tdi_data *tdi;
+
+	/* Attestation endpoints: authentication of the device, and object service for the VMM */
+	struct tio_dsm_att *host_att;
+	struct tio_dsm_att *obj_att;
 };
 
 /* Describes TIO TDI, the context is created by TIO_TDI_CREATE */
@@ -285,6 +329,8 @@ struct tio_host {
 #define tsm_dev_to_tio_host(tsmdev)	((struct tio_host *)dev_get_drvdata(&(tsmdev)->dev))
 
 int sev_tio_init(struct sev_tio_status *t);
+int sev_tio_save_output(struct tio_dsm_data *dev_data, u32 dobjid, u8 *type, void **data,
+			size_t *len);
 int sev_tio_continue(struct tio_dsm_data *dev_data);
 
 int sev_tio_dev_create(struct tio_dsm_data *dev_data, u16 device_id, u16 root_port_id,
@@ -315,5 +361,26 @@ int sev_tio_guest_request(struct tio_dsm_data *dev_data, struct tio_tdi_data *td
 
 int sev_tio_asid_fence_clear(struct sla_addr_t dev_ctx, u64 gctx_paddr, int *psp_ret);
 int sev_tio_asid_fence_status(struct tio_dsm_data *dev_data, u32 asid, bool *fenced);
+
+/*
+ * Attestation. Two endpoints are registered for the DSM on connect:
+ * - the host one authenticates the device (the PSP does DEV_CONNECT) and returns
+ *   the evidence of the host's session; accepting it enables IDE and the assignment;
+ * - the object service one gives the VMM the device certificates, fresh measurements
+ *   and the TDISP interface report of the bound TDI to pass on to the guest.
+ */
+struct tio_dsm_att {
+	struct attestation_spdm spdm; /* First */
+	struct tio_dsm *dsm;
+};
+
+#define dsm_to_pdev(dsm)	((dsm)->tsm.base_tsm.pdev)
+
+/*
+ * Exported by sev-host-spdm.c (the attestation SPDM endpoints, the sev-host-spdm module)
+ * to the TSM, it calls the TSM back via tio_dsm::ops.
+ */
+int dsm_att_register(struct tio_dsm *dsm);
+void dsm_att_unregister(struct tio_dsm *dsm);
 
 #endif	/* __PSP_SEV_TIO_H__ */

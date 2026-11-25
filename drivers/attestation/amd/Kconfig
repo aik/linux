@@ -14,6 +14,17 @@ config ATTESTATION_AMD_SEV_GUEST
 	  The /dev/sev-guest misc device also provides report and derived-key
 	  ioctls. SVSM service reports and manifests use the TSM interface.
 
+config ATTESTATION_AMD_SEV_TIO_HOST
+	tristate
+	depends on ATTESTATION_SPDM
+	help
+	  Attestation SPDM endpoints of the AMD SEV-TIO host TSM driver: the
+	  host one authenticates a TDISP capable device and accepts its
+	  evidence, the object service one gives the VMM the evidence to pass
+	  on to the guest. Selected by the TSM driver (AMD_SEV_TIO_HOST).
+
+	  If built as a module, it will be called sev-host-spdm.
+
 config ATTESTATION_AMD_SEV_TIO_GUEST
 	tristate
 	depends on ATTESTATION_SPDM
