@@ -79,9 +79,8 @@ struct tio_dsm {
 	/* The TDI which TDI_REPORT is run on; set by the TDI bind code */
 	struct tsm_tdi_tio *tdi;
 
-	/* Attestation endpoints: authentication of the device, and object service for the VMM */
+	/* Attestation endpoint for authentication of the device */
 	struct tio_dsm_att *host_att;
-	struct tio_dsm_att *obj_att;
 };
 
 /* Describes TIO TDI, the context is created by TIO_TDI_CREATE */

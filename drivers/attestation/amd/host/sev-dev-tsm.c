@@ -576,10 +576,6 @@ down:
 out:
 	dsm_att_unlock(dsm);
 
-	/* The object service data is of the old connection; the locks are not held */
-	if (!ret && dsm->obj_att)
-		attestation_spdm_invalidate(&dsm->obj_att->spdm);
-
 	return ret;
 }
 
@@ -624,75 +620,9 @@ static int dsm_att_accept(struct attestation_spdm *spdm)
 	return ret;
 }
 
-static int dsm_att_collect_objects(struct attestation_spdm *spdm,
-				   const struct attestation_spdm_collection *request,
-				   struct attestation_spdm_data *data)
-{
-	struct tio_dsm *dsm = tio_att_to_dsm(spdm);
-	struct tsm_dsm_tio *dev_data = &dsm->data;
-	size_t len;
-	void *buf;
-	u8 type;
-	int ret;
-
-	ret = dsm_att_lock(dsm);
-	if (ret)
-		return ret;
-
-	if (!dsm->connected) {
-		ret = -ENODEV;
-		goto out;
-	}
-
-	/* The PSP uses the slot the session was set up with */
-	if (request->slot != dev_data->cert_slot) {
-		ret = -EINVAL;
-		goto out;
-	}
-
-	if (request->objects & BIT(ATTESTATION_SPDM_MEASUREMENTS)) {
-		ret = dsm_measure(dsm, request->nonce);
-		if (ret)
-			goto out;
-	}
-
-	if (request->objects & BIT(ATTESTATION_SPDM_REPORT)) {
-		if (!dsm->tdi) {
-			ret = -ENODEV;
-			goto out;
-		}
-
-		ret = sev_tio_tdi_report(dev_data, dsm->tdi);
-		ret = sev_tio_spdm_cmd(dsm, ret);
-		if (ret)
-			goto out;
-
-		ret = sev_tio_save_output(dev_data, SPDM_DOBJ_ID_REPORT, &type, &buf, &len);
-		if (ret)
-			goto out;
-
-		tio_dobj_replace(&dsm->report, buf, len);
-	}
-
-	/* The result replaces what was published, so always give all that is known */
-	ret = dsm_att_put_evidence(dsm, data);
-	if (ret)
-		goto out;
-
-	if (dsm->report.data)
-		ret = attestation_spdm_object_set(data, ATTESTATION_SPDM_REPORT, dsm->report.data,
-						  dsm->report.len);
-out:
-	dsm_att_unlock(dsm);
-
-	return ret;
-}
-
 #define DSM_ATT_SLOTS		0xff
 #define DSM_ATT_HOST_OBJECTS	(DSM_ATT_SLOTS | BIT(ATTESTATION_SPDM_TRANSCRIPT) | \
 				 BIT(ATTESTATION_SPDM_MEASUREMENTS))
-#define DSM_ATT_OBJSVC_OBJECTS	(DSM_ATT_SLOTS | BIT(ATTESTATION_SPDM_MEASUREMENTS) | \
-				 BIT(ATTESTATION_SPDM_REPORT))
 
 static const struct attestation_spdm_ops dsm_att_host_ops = {
 	.role = ATTESTATION_SPDM_ROLE_HOST,
@@ -701,13 +631,6 @@ static const struct attestation_spdm_ops dsm_att_host_ops = {
 	.prepare_restart = dsm_att_prepare_restart,
 	.authenticate = dsm_att_authenticate,
 	.accept = dsm_att_accept,
-};
-
-static const struct attestation_spdm_ops dsm_att_objsvc_ops = {
-	.role = ATTESTATION_SPDM_ROLE_OBJECT_SERVICE,
-	.supported_objects = DSM_ATT_OBJSVC_OBJECTS,
-	.supported_slots = DSM_ATT_SLOTS,
-	.collect_objects = dsm_att_collect_objects,
 };
 
 static struct tio_dsm_att *dsm_att_create(struct tio_dsm *dsm,
@@ -753,22 +676,12 @@ static int dsm_att_register(struct tio_dsm *dsm)
 
 	dsm->host_att = att;
 
-	att = dsm_att_create(dsm, &dsm_att_objsvc_ops);
-	if (IS_ERR(att)) {
-		dsm_att_destroy(&dsm->host_att);
-		return PTR_ERR(att);
-	}
-
-	dsm->obj_att = att;
-
 	return 0;
 }
 
 static void dsm_att_unregister(struct tio_dsm *dsm)
 {
-	/* The host one first: its operations invalidate the object service */
 	dsm_att_destroy(&dsm->host_att);
-	dsm_att_destroy(&dsm->obj_att);
 }
 /*
  * connect() only makes the device known to the attestation: the SPDM session is set up
