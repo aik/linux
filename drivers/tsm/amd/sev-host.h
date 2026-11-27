@@ -379,7 +379,17 @@ struct tio_dsm_att {
  * Exported by sev-host-spdm.c (the attestation SPDM endpoints, the sev-host-spdm module)
  * to the TSM, it calls the TSM back via tio_dsm::ops.
  */
+struct attestation_spdm_data;
+struct attestation_spdm_ops;
+
+void dsm_att_unlock(struct tio_dsm *dsm);
+int dsm_att_lock(struct tio_dsm *dsm);
+int dsm_att_put_certs(struct tio_dsm *dsm, struct attestation_spdm_data *data);
+struct tio_dsm_att *dsm_att_create(struct tio_dsm *dsm, const struct attestation_spdm_ops *ops,
+				   bool anonymous);
+void dsm_att_destroy(struct tio_dsm_att **attp);
 int dsm_att_register(struct tio_dsm *dsm);
 void dsm_att_unregister(struct tio_dsm *dsm);
+extern const struct attestation_spdm_ops dsm_att_objsvc_ops;
 
 #endif	/* __PSP_SEV_TIO_H__ */
