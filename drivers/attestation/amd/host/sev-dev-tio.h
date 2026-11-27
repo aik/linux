@@ -48,6 +48,9 @@ struct tsm_dsm_tio {
 	int psp_ret;
 	u8 cmd_data[SEV_TIO_MAX_COMMAND_LENGTH];
 	void *data_pg; /* Data page for DEV_STATUS/TDI_STATUS/TDI_INFO/ASID_FENCE */
+	/* Guest request (TDI_INFO_REQ etc.) pages, used one request at a time (DSM lock) */
+	void *guest_req_buf;
+	void *guest_resp_buf; /* Firmware page, the PSP writes the response */
 
 #define TIO_IDE_MAX_TC	8
 	struct pci_ide *ide[TIO_IDE_MAX_TC];
@@ -60,6 +63,37 @@ struct tio_dobj {
 };
 
 struct tio_dsm_att;
+
+/* Describes TIO TDI, the context is created by TIO_TDI_CREATE */
+struct tsm_tdi_tio {
+	struct sla_addr_t tdi_ctx;
+	u64 gctx_paddr;
+	u32 asid;
+	bool unfence;
+	u64 mmio_reporting_offset;
+	/* Runtime FW generated TDI ID, valid after TDI_BIND; the guest has to use it */
+	u64 tdi_id;
+};
+
+/*
+ * TDISP state of one function (a TDI): the TDI is created for the vDEVICE of the function
+ * and goes with it. Many of these share one DSM, each is reached from its own
+ * pci_dev->tsm (see struct tio_vf and struct tio_dsm::fn). Protected by the DSM lock.
+ */
+struct tio_fn {
+	/* The TDI, NULL until the vDEVICE binds it */
+	struct tsm_tdi_tio *tdi;
+	/* The vDEVICE which owns @tdi */
+	void *tdi_owner;
+	/* Interface report of @tdi */
+	struct tio_dobj report;
+};
+
+/* Describes TSM structure of a function other than PF0 (a VF) pointed by pci_dev->tsm */
+struct tio_vf {
+	struct pci_tsm tsm;
+	struct tio_fn fn;
+};
 
 /* Describes TSM structure for PF0 pointed by pci_dev->tsm */
 struct tio_dsm {
@@ -75,21 +109,11 @@ struct tio_dsm {
 	struct tio_dobj meas;
 	/* @meas holds the measurements log (the exchange), not just the response */
 	bool meas_log;
-	struct tio_dobj report;
-	/* The TDI which TDI_REPORT is run on; set by the TDI bind code */
-	struct tsm_tdi_tio *tdi;
+	/* PF0's own TDISP state, for when PF0 itself is assigned to a guest */
+	struct tio_fn fn;
 
 	/* Attestation endpoint for authentication of the device */
 	struct tio_dsm_att *host_att;
-};
-
-/* Describes TIO TDI, the context is created by TIO_TDI_CREATE */
-struct tsm_tdi_tio {
-	struct sla_addr_t tdi_ctx;
-	u64 gctx_paddr;
-	u32 asid;
-	bool unfence;
-	u64 mmio_reporting_offset;
 };
 
 /* Data object IDs */

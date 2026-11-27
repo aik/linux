@@ -6,10 +6,13 @@
 #include <linux/pci.h>
 #include <linux/sev-tio-evidence.h>
 #include <linux/device.h>
+#include <linux/amd-iommu.h>
 #include <linux/iommufd.h>
+#include <linux/kvm_host.h>
 #include <linux/tsm.h>
 #include <linux/pci-doe.h>
 #include <linux/bitfield.h>
+#include <linux/delay.h>
 #include <linux/module.h>
 
 #include <linux/psp.h>
@@ -18,6 +21,7 @@
 
 #include <asm/sev-common.h>
 #include <asm/sev.h>
+#include <asm/sev-kvm.h>
 
 #include "sev-dev-tio.h"
 
@@ -27,6 +31,18 @@ MODULE_IMPORT_NS("CTLV");
 MODULE_IMPORT_NS("IOMMUFD");
 
 #define pdev_to_tio_dsm(pdev)	(container_of((pdev)->tsm, struct tio_dsm, tsm.base_tsm))
+
+/* The TDISP state of a function: PF0 keeps its own in the DSM, others in their struct tio_vf */
+static struct tio_fn *pdev_to_tio_fn(struct pci_dev *pdev)
+{
+	if (!pdev->tsm)
+		return NULL;
+
+	if (is_pci_tsm_pf0(pdev))
+		return &pdev_to_tio_dsm(pdev)->fn;
+
+	return &container_of(pdev->tsm, struct tio_vf, tsm)->fn;
+}
 
 static int sev_tio_spdm_cmd(struct tio_dsm *dsm, int ret)
 {
@@ -227,11 +243,11 @@ static void dsm_evidence_free(struct tio_dsm *dsm)
 {
 	tio_dobj_free(&dsm->certs);
 	tio_dobj_free(&dsm->meas);
-	tio_dobj_free(&dsm->report);
 	dsm->meas_log = false;
 }
 
 static void dsm_att_unregister(struct tio_dsm *dsm);
+static void dsm_fn_destroy(struct pci_dev *pdev, struct tio_fn *fn);
 
 static struct pci_tsm *tio_pf0_probe(struct pci_dev *pdev, struct tsm_dev *tsmdev)
 {
@@ -263,18 +279,18 @@ static struct pci_tsm *tio_pf0_probe(struct pci_dev *pdev, struct tsm_dev *tsmde
  */
 static struct pci_tsm *tio_tdi_probe(struct pci_dev *pdev, struct tsm_dev *tsmdev)
 {
-	struct pci_tsm *tsm __free(kfree) = kzalloc_obj(*tsm);
+	struct tio_vf *vf __free(kfree) = kzalloc_obj(*vf);
 	int rc;
 
-	if (!tsm)
+	if (!vf)
 		return NULL;
 
-	rc = pci_tsm_link_constructor(pdev, tsm, tsmdev);
+	rc = pci_tsm_link_constructor(pdev, &vf->tsm, tsmdev);
 	if (rc)
 		return NULL;
 
 	pci_dbg(pdev, "TSM (sub-function) enabled\n");
-	return no_free_ptr(tsm);
+	return &no_free_ptr(vf)->tsm;
 }
 
 static struct pci_tsm *dsm_probe(struct tsm_dev *tsmdev, struct pci_dev *pdev)
@@ -302,12 +318,34 @@ static void dsm_remove(struct pci_tsm *tsm)
 		struct tio_dsm *dsm = container_of(tsm, struct tio_dsm, tsm.base_tsm);
 
 		dsm_att_unregister(dsm);
+		dsm_fn_destroy(pdev, &dsm->fn);
 		dsm_evidence_free(dsm);
 		pci_tsm_pf0_destructor(&dsm->tsm);
 		kfree(dsm);
 	} else {
-		kfree(tsm);
+		struct tio_vf *vf = container_of(tsm, struct tio_vf, tsm);
+
+		/*
+		 * The core removes the functions before it disconnects the DSM, under the
+		 * same locks as the disconnect: a TDI which outlived its vDEVICE (forced
+		 * removal) goes now, while the PSP still has the device.
+		 */
+		dsm_fn_destroy(pdev, &vf->fn);
+		kfree(vf);
 	}
+}
+
+/* The pages of the guest requests (see tio_vdevice_guest_request()), live as long as the DEV */
+static void dsm_guest_bufs_free(struct tsm_dsm_tio *dev_data)
+{
+	if (dev_data->guest_resp_buf)
+		snp_free_firmware_page(dev_data->guest_resp_buf);
+
+	if (dev_data->guest_req_buf)
+		free_page((unsigned long)dev_data->guest_req_buf);
+
+	dev_data->guest_req_buf = NULL;
+	dev_data->guest_resp_buf = NULL;
 }
 
 static int dsm_create(struct tio_dsm *dsm)
@@ -318,6 +356,8 @@ static int dsm_create(struct tio_dsm *dsm)
 	u16 device_id;
 	u16 root_port_id;
 	u32 lnkcap = 0;
+	void *req_pg, *resp_pg;
+	int ret;
 
 	if (!pdev->bus)
 		return -ENODEV;
@@ -332,7 +372,25 @@ static int dsm_create(struct tio_dsm *dsm)
 
 	root_port_id = FIELD_GET(PCI_EXP_LNKCAP_PN, lnkcap);
 
-	return sev_tio_dev_create(&dsm->data, device_id, root_port_id, segment_id);
+	req_pg = (void *)get_zeroed_page(GFP_KERNEL_ACCOUNT);
+	if (!req_pg)
+		return -ENOMEM;
+
+	/* The PSP writes the response, so its page must be in the firmware state */
+	resp_pg = snp_alloc_firmware_page(GFP_KERNEL_ACCOUNT | __GFP_ZERO);
+	if (!resp_pg) {
+		free_page((unsigned long)req_pg);
+		return -ENOMEM;
+	}
+
+	dsm->data.guest_req_buf = req_pg;
+	dsm->data.guest_resp_buf = resp_pg;
+
+	ret = sev_tio_dev_create(&dsm->data, device_id, root_port_id, segment_id);
+	if (ret)
+		dsm_guest_bufs_free(&dsm->data);
+
+	return ret;
 }
 
 #define dsm_to_pdev(dsm)	((dsm)->tsm.base_tsm.pdev)
@@ -343,6 +401,12 @@ static void dsm_conn_down(struct tio_dsm *dsm)
 	struct tsm_dsm_tio *dev_data = &dsm->data;
 	int ret;
 
+	/*
+	 * The TDI of PF0 itself, if it was assigned. The TDIs of the other functions are
+	 * gone with their contexts, which the core removes before disconnecting.
+	 */
+	dsm_fn_destroy(dsm_to_pdev(dsm), &dsm->fn);
+
 	ret = sev_tio_dev_disconnect(dev_data, force);
 	ret = sev_tio_spdm_cmd(dsm, ret);
 	if (ret && !force) {
@@ -351,6 +415,7 @@ static void dsm_conn_down(struct tio_dsm *dsm)
 	}
 
 	sev_tio_dev_reclaim(dev_data);
+	dsm_guest_bufs_free(dev_data);
 
 	streams_disable(dev_data->ide);
 	if (dsm->accepted)
@@ -455,6 +520,7 @@ static int dsm_conn_up(struct tio_dsm *dsm, unsigned int slot)
 
 free_exit:
 	sev_tio_dev_reclaim(dev_data);
+	dsm_guest_bufs_free(dev_data);
 
 	streams_disable(dev_data->ide);
 	dsm_evidence_free(dsm);
@@ -503,6 +569,8 @@ disable:
 struct tio_dsm_att {
 	struct attestation_spdm spdm; /* First */
 	struct tio_dsm *dsm;
+	/* The function an object service endpoint serves (its TDI), NULL for the host one */
+	struct pci_dev *pdev;
 };
 
 #define tio_att_to_dsm(s)	(container_of((s), struct tio_dsm_att, spdm)->dsm)
@@ -675,7 +743,9 @@ static int dsm_att_collect_objects(struct attestation_spdm *spdm,
 				   struct attestation_spdm_data *data)
 {
 	struct tio_dsm *dsm = tio_att_to_dsm(spdm);
+	struct pci_dev *pdev = container_of(spdm, struct tio_dsm_att, spdm)->pdev;
 	struct tsm_dsm_tio *dev_data = &dsm->data;
+	struct tio_fn *fn;
 	size_t len;
 	void *buf;
 	u8 type;
@@ -685,7 +755,8 @@ static int dsm_att_collect_objects(struct attestation_spdm *spdm,
 	if (ret)
 		return ret;
 
-	if (!dsm->connected) {
+	fn = pdev ? pdev_to_tio_fn(pdev) : NULL;
+	if (!dsm->connected || !fn) {
 		ret = -ENODEV;
 		goto out;
 	}
@@ -703,12 +774,12 @@ static int dsm_att_collect_objects(struct attestation_spdm *spdm,
 	}
 
 	if (request->objects & BIT(ATTESTATION_SPDM_REPORT)) {
-		if (!dsm->tdi) {
+		if (!fn->tdi) {
 			ret = -ENODEV;
 			goto out;
 		}
 
-		ret = sev_tio_tdi_report(dev_data, dsm->tdi);
+		ret = sev_tio_tdi_report(dev_data, fn->tdi);
 		ret = sev_tio_spdm_cmd(dsm, ret);
 		if (ret)
 			goto out;
@@ -717,7 +788,7 @@ static int dsm_att_collect_objects(struct attestation_spdm *spdm,
 		if (ret)
 			goto out;
 
-		tio_dobj_replace(&dsm->report, buf, len);
+		tio_dobj_replace(&fn->report, buf, len);
 	}
 
 	/* The result replaces what was published, so always give all that is known */
@@ -725,9 +796,9 @@ static int dsm_att_collect_objects(struct attestation_spdm *spdm,
 	if (ret)
 		goto out;
 
-	if (dsm->report.data)
-		ret = attestation_spdm_object_set(data, ATTESTATION_SPDM_REPORT, dsm->report.data,
-						  dsm->report.len);
+	if (fn->report.data)
+		ret = attestation_spdm_object_set(data, ATTESTATION_SPDM_REPORT, fn->report.data,
+						  fn->report.len);
 out:
 	dsm_att_unlock(dsm);
 
@@ -748,7 +819,7 @@ static const struct attestation_spdm_ops dsm_att_objsvc_ops = {
 	.collect_objects = dsm_att_collect_objects,
 };
 
-static struct tio_dsm_att *dsm_att_create(struct tio_dsm *dsm,
+static struct tio_dsm_att *dsm_att_create(struct tio_dsm *dsm, struct pci_dev *pdev,
 					  const struct attestation_spdm_ops *ops,
 					  bool anonymous)
 {
@@ -760,6 +831,7 @@ static struct tio_dsm_att *dsm_att_create(struct tio_dsm *dsm,
 		return att;
 
 	att->dsm = dsm;
+	att->pdev = pdev;
 	if (anonymous)
 		ret = attestation_register_anonymous(&att->spdm.att);
 	else
@@ -789,7 +861,7 @@ static int dsm_att_register(struct tio_dsm *dsm)
 {
 	struct tio_dsm_att *att;
 
-	att = dsm_att_create(dsm, &dsm_att_host_ops, false);
+	att = dsm_att_create(dsm, NULL, &dsm_att_host_ops, false);
 	if (IS_ERR(att))
 		return PTR_ERR(att);
 
@@ -803,6 +875,233 @@ static void dsm_att_unregister(struct tio_dsm *dsm)
 	dsm_att_destroy(&dsm->host_att);
 }
 /*
+ * TDI: there is one per vDEVICE, in the state of the function of the vDEVICE (struct tio_fn
+ * reached via pci_dev->tsm), and many of them share a DSM. The vDEVICE requests the TDISP
+ * state changes. The TDI (and the report) is gone with the vDEVICE or with the context of the
+ * function, whichever comes first. All these run with dsm_att_lock() taken.
+ */
+static int dsm_tdi_status(struct tio_dsm *dsm, struct tsm_tdi_tio *tdi_data,
+			  enum sev_tio_tdisp_state *state)
+{
+	struct tsm_dsm_tio *dev_data = &dsm->data;
+	int ret;
+
+	ret = sev_tio_tdi_status(dev_data, tdi_data);
+	ret = sev_tio_spdm_cmd(dsm, ret);
+	if (ret)
+		return ret;
+
+	return sev_tio_tdi_status_fin(dev_data, state);
+}
+
+static int dsm_tdi_save_report(struct tio_dsm *dsm, struct tio_fn *fn)
+{
+	struct tsm_dsm_tio *dev_data = &dsm->data;
+	size_t len;
+	void *buf;
+	u8 type;
+	int ret;
+
+	ret = sev_tio_save_output(dev_data, SPDM_DOBJ_ID_REPORT, &type, &buf, &len);
+	if (ret)
+		return ret;
+
+	tio_dobj_replace(&fn->report, buf, len);
+
+	return 0;
+}
+
+/*
+ * Releases the TDI of the function @fn of @pdev, if any. The PSP part runs only while the DSM
+ * is connected, with the DSM lock taken (by the caller, or by the disconnect).
+ */
+static void dsm_fn_destroy(struct pci_dev *pdev, struct tio_fn *fn)
+{
+	struct tio_dsm *dsm = pdev_to_tio_dsm(pdev->tsm->dsm_dev);
+	struct tsm_dsm_tio *dev_data = &dsm->data;
+	struct tsm_tdi_tio *tdi_data = fn->tdi;
+	enum sev_tio_tdisp_state state;
+	bool fenced = false;
+	int ret;
+
+	tio_dobj_free(&fn->report);
+
+	if (!tdi_data)
+		return;
+
+	if (!dsm->connected) {
+		/* The PSP has dropped the device with the connection */
+		fn->tdi = NULL;
+		fn->tdi_owner = NULL;
+		kfree(tdi_data);
+		return;
+	}
+
+	/* TDI_UNBIND is only for TDIs which were bound */
+	if (tdi_data->gctx_paddr) {
+		ret = sev_tio_tdi_unbind(dev_data, tdi_data, false);
+		ret = sev_tio_spdm_cmd(dsm, ret);
+		if (ret) {
+			ret = sev_tio_tdi_unbind(dev_data, tdi_data, true);
+			sev_tio_spdm_cmd(dsm, ret);
+		}
+
+		/* Verify the TDISP state is CONFIG_UNLOCKED now */
+		ret = dsm_tdi_status(dsm, tdi_data, &state);
+		if (ret)
+			pci_err(pdev, "TDI status failed, ret=%d\n", ret);
+		else if (state != SEV_TIO_TDISP_CONFIG_UNLOCKED)
+			pci_err(pdev, "TDI is not unlocked, state=%d\n", state);
+
+		if (!sev_tio_asid_fence_status(dev_data, tdi_data->asid, &fenced) && fenced &&
+		    tdi_data->unfence) {
+			ret = sev_tio_asid_fence_clear(dev_data->dev_ctx, tdi_data->gctx_paddr,
+						       &dev_data->psp_ret);
+			pci_notice(pdev, "Unfenced VM=%llx ASID=%d ret=%d %d",
+				   tdi_data->gctx_paddr, tdi_data->asid, ret, dev_data->psp_ret);
+		}
+	}
+
+	sev_tio_tdi_reclaim(dev_data, tdi_data);
+
+	fn->tdi = NULL;
+	fn->tdi_owner = NULL;
+	kfree(tdi_data);
+}
+
+/* The VM context of the TDI: the guest context page and the ASID */
+static int dsm_tdi_vm_context(struct kvm *kvm, u64 *gctx_paddr, u32 *asid)
+{
+#if IS_ENABLED(CONFIG_KVM_AMD_SEV)
+	struct kvm_sev_info *sev = &to_kvm_svm(kvm)->sev_info;
+
+	if (!sev->es_active || !sev->snp_context)
+		return -ENOSYS;
+
+	*gctx_paddr = __psp_pa(sev->snp_context);
+	*asid = sev->asid;
+
+	return 0;
+#else
+	return -EOPNOTSUPP;
+#endif
+}
+
+/*
+ * TDI_CREATE and TDI_BIND (leaves the TDI in CONFIG_LOCKED unless @run).
+ * The TDI is the function of the vDEVICE (a VF, or PF0 itself), not the DSM: the DSM is PF0
+ * which only provides the SPDM session and IDE. The guest sees the TDI at the vDEVICE's virt_id.
+ */
+static int dsm_tdi_bind(struct tio_dsm *dsm, struct iommufd_vdevice *vdev, struct kvm *kvm,
+			bool run)
+{
+	struct pci_dev *pdev = to_pci_dev(iommufd_vdevice_to_device(vdev));
+	struct tio_fn *fn = pdev_to_tio_fn(pdev);
+	void *owner = vdev;
+	struct tsm_dsm_tio *dev_data = &dsm->data;
+	enum sev_tio_tdisp_state state;
+	struct tsm_tdi_tio *tdi_data;
+	u64 gctx_paddr, max_res_len = 0;
+	struct resource *r;
+	bool first_bind;
+	u32 asid;
+	int ret, i;
+
+	ret = dsm_tdi_vm_context(kvm, &gctx_paddr, &asid);
+	if (ret)
+		return ret;
+
+	if (!dsm->connected || !dsm->accepted || !fn)
+		return -ENODEV;
+
+	if (fn->tdi && fn->tdi_owner != owner)
+		return -EBUSY;
+
+	if (!fn->tdi) {
+		tdi_data = kzalloc_obj(*tdi_data);
+		if (!tdi_data)
+			return -ENOMEM;
+
+		pci_dev_for_each_resource(pdev, r, i)
+			max_res_len = max(max_res_len, pci_resource_len(pdev, i));
+
+		/* The MMIO offset reported to the guest, random and 4K aligned */
+		tdi_data->mmio_reporting_offset = get_random_u64() & ~(max_res_len - 1) &
+					     ~(0xFULL << 60);
+
+		ret = sev_tio_tdi_create(dev_data, tdi_data, pci_dev_id(pdev), pci_domain_nr(pdev->bus));
+		if (ret) {
+			kfree(tdi_data);
+			return ret;
+		}
+
+		fn->tdi = tdi_data;
+		fn->tdi_owner = owner;
+	}
+
+	tdi_data = fn->tdi;
+
+	if (run) {
+		/* Moving on from CONFIG_LOCKED only */
+		ret = dsm_tdi_status(dsm, tdi_data, &state);
+		if (ret)
+			return ret;
+		if (state == SEV_TIO_TDISP_RUN)
+			return 0;
+		if (state != SEV_TIO_TDISP_CONFIG_LOCKED)
+			return -EFAULT;
+	} else if (tdi_data->gctx_paddr) {
+		ret = dsm_tdi_status(dsm, tdi_data, &state);
+		if (ret)
+			return ret;
+		return state == SEV_TIO_TDISP_CONFIG_LOCKED ? 0 : -EBUSY;
+	}
+
+	/*
+	 * The PSP requires ALL_REQUEST_REDIRECT if neither XT nor the root port
+	 * enforcement is there; XT is not supported.
+	 */
+	first_bind = !tdi_data->gctx_paddr;
+	ret = sev_tio_tdi_bind(dev_data, tdi_data, vdev->virt_id, gctx_paddr, asid, run, true);
+	ret = sev_tio_spdm_cmd(dsm, ret);
+	if (ret) {
+		pci_err(pdev, "TDI_BIND%s failed: ret=%d psp_ret=%d\n", run ? " (RUN)" : "",
+			ret, dev_data->psp_ret);
+		return ret;
+	}
+
+	ret = dsm_tdi_save_report(dsm, fn);
+	if (ret)
+		return ret;
+
+	/*
+	 * The PSP assigns a new TDI ID when it locks the interface, the VMM passes it on
+	 * to the guest. LOCKED -> RUN keeps it.
+	 */
+	struct sev_tio_tdi_info_data info = { .length = sizeof(info) };
+	if (!run || first_bind) {
+		ret = sev_tio_tdi_info(dev_data, tdi_data, &info);
+		if (ret) {
+			pci_err(pdev, "TDI_INFO failed: ret=%d psp_ret=%d\n", ret,
+				dev_data->psp_ret);
+			return ret;
+		}
+		tdi_data->tdi_id = info.tdi_id;
+	}
+
+	if (run) {
+		tdi_data->unfence = true;
+		return 0;
+	}
+
+	ret = dsm_tdi_status(dsm, tdi_data, &state);
+	if (ret)
+		return ret;
+
+	return state == SEV_TIO_TDISP_CONFIG_LOCKED ? 0 : -EFAULT;
+}
+
+/*
  * vIOMMU and vDEVICE: the VMM creates a vIOMMU of the TSM of the device and a vDEVICE
  * for each device assigned to the guest. The vDEVICE keeps the DSM connected and gives
  * the VMM the object service endpoint (as an FD, there can be many per DSM).
@@ -810,6 +1109,7 @@ static void dsm_att_unregister(struct tio_dsm *dsm)
 struct tio_vdev {
 	struct iommufd_vdevice core; /* First */
 	bool ctx; /* The device holds a pci_tsm_context_get() reference */
+	struct tio_dsm *dsm;
 	struct tio_dsm_att *obj_att;
 };
 
@@ -833,6 +1133,26 @@ static void tio_vdevice_destroy(struct iommufd_vdevice *vdev)
 {
 	struct tio_vdev *tv = container_of(vdev, struct tio_vdev, core);
 	struct pci_dev *pdev = to_pci_dev(iommufd_vdevice_to_device(vdev));
+	struct tio_dsm *dsm = tv->dsm;
+	int ret;
+
+	/*
+	 * The TDI must go before the DSM connection does. The context blocks the
+	 * disconnect but not the forced removal which does the cleanup itself.
+	 */
+	do {
+		ret = dsm_att_lock(dsm);
+		if (ret == -EAGAIN)
+			msleep(1);
+	} while (ret == -EAGAIN);
+
+	if (!ret) {
+		struct tio_fn *fn = pdev_to_tio_fn(pdev);
+
+		if (fn && fn->tdi_owner == vdev)
+			dsm_fn_destroy(pdev, fn);
+		dsm_att_unlock(dsm);
+	}
 
 	dsm_att_destroy(&tv->obj_att);
 	pci_tsm_context_put(pdev);
@@ -849,8 +1169,113 @@ static struct file *tio_vdevice_attestation_file(struct iommufd_vdevice *vdev)
 	return attestation_file_create(&tv->obj_att->spdm.att);
 }
 
+static int tio_vdevice_set_tdisp_state(struct iommufd_vdevice *vdev,
+				       enum iommu_vdevice_tdisp_state state, u64 *tdi_id)
+{
+	struct tio_vdev *tv = container_of(vdev, struct tio_vdev, core);
+	struct device *dev = iommufd_vdevice_to_device(vdev);
+	struct tio_dsm *dsm = tv->dsm;
+	struct tio_fn *fn;
+	struct kvm *kvm;
+	int ret;
+
+	switch (state) {
+	case IOMMU_VDEVICE_TDISP_STATE_UNLOCKED:
+	case IOMMU_VDEVICE_TDISP_STATE_LOCKED:
+	case IOMMU_VDEVICE_TDISP_STATE_RUN:
+		break;
+	default:
+		return -EOPNOTSUPP;
+	}
+
+	kvm = file_to_kvm_x86(vdev->viommu->kvm_file);
+	if (!kvm)
+		return -EINVAL;
+
+	ret = dsm_att_lock(dsm);
+	if (ret)
+		return ret;
+
+	fn = pdev_to_tio_fn(to_pci_dev(dev));
+	if (!fn) {
+		ret = -ENODEV;
+		goto out;
+	}
+
+	if (state == IOMMU_VDEVICE_TDISP_STATE_UNLOCKED) {
+		if (fn->tdi_owner == vdev)
+			dsm_fn_destroy(to_pci_dev(dev), fn);
+		goto out;
+	}
+
+	/* Switch the DTE of the device to the one of the secure world */
+	ret = amd_iommu_tsm_enable(dev);
+	if (ret)
+		goto out;
+
+	ret = dsm_tdi_bind(dsm, vdev, kvm, state == IOMMU_VDEVICE_TDISP_STATE_RUN);
+	if (ret && fn->tdi_owner == vdev && !fn->tdi->gctx_paddr)
+		dsm_fn_destroy(to_pci_dev(dev), fn);
+	else if (!ret && fn->tdi_owner == vdev)
+		*tdi_id = fn->tdi->tdi_id;
+out:
+	dsm_att_unlock(dsm);
+
+	return ret;
+}
+
+/* A guest message and its response are a page each */
+static int tio_vdevice_guest_request(struct iommufd_vdevice *vdev, void *req, size_t req_len,
+				     void *rsp, size_t rsp_cap, size_t *rsp_len, u64 *fw_err)
+{
+	struct tio_vdev *tv = container_of(vdev, struct tio_vdev, core);
+	struct device *dev = iommufd_vdevice_to_device(vdev);
+	struct tio_dsm *dsm = tv->dsm;
+	struct tsm_dsm_tio *dev_data = &dsm->data;
+	struct tio_fn *fn;
+	int ret;
+
+	if (req_len > PAGE_SIZE)
+		return -EINVAL;
+
+	ret = dsm_att_lock(dsm);
+	if (ret)
+		return ret;
+
+	fn = pdev_to_tio_fn(to_pci_dev(dev));
+	if (!fn || fn->tdi_owner != vdev || !fn->tdi || !fn->tdi->gctx_paddr ||
+	    !dev_data->guest_req_buf || !dev_data->guest_resp_buf) {
+		ret = -ENODEV;
+		goto out;
+	}
+
+	ret = amd_iommu_tsm_enable(dev);
+	if (ret)
+		goto out;
+
+	/* The pages are of the DSM, the lock makes it one request at a time */
+	memset(dev_data->guest_req_buf, 0, PAGE_SIZE);
+	memcpy(dev_data->guest_req_buf, req, req_len);
+
+	ret = sev_tio_guest_request(dev_data, fn->tdi, dev_data->guest_req_buf,
+				    dev_data->guest_resp_buf);
+	ret = sev_tio_spdm_cmd(dsm, ret);
+	*fw_err = dev_data->psp_ret;
+	if (ret)
+		goto out;
+
+	*rsp_len = min_t(size_t, rsp_cap, PAGE_SIZE);
+	memcpy(rsp, dev_data->guest_resp_buf, *rsp_len);
+out:
+	dsm_att_unlock(dsm);
+
+	return ret;
+}
+
 static const struct iommufd_vdevice_ops tio_vdevice_ops = {
 	.attestation_file = tio_vdevice_attestation_file,
+	.set_tdisp_state = tio_vdevice_set_tdisp_state,
+	.guest_request = tio_vdevice_guest_request,
 };
 
 static int tio_vdevice_init(struct iommufd_vdevice *vdev)
@@ -880,7 +1305,7 @@ static int tio_vdevice_init(struct iommufd_vdevice *vdev)
 
 	dsm = pdev_to_tio_dsm(pdev->tsm->dsm_dev);
 
-	att = dsm_att_create(dsm, &dsm_att_objsvc_ops, true);
+	att = dsm_att_create(dsm, pdev, &dsm_att_objsvc_ops, true);
 	if (IS_ERR(att)) {
 		ret = PTR_ERR(att);
 		goto put_ctx;
@@ -897,9 +1322,12 @@ static int tio_vdevice_init(struct iommufd_vdevice *vdev)
 	if (ret)
 		goto destroy;
 
+	tv->dsm = dsm;
 	tv->obj_att = att;
 	vdev->ops = &tio_vdevice_ops;
-	vdev->supported_ops = BIT_ULL(IOMMU_VDEVICE_OP_GET_ATTESTATION_FD);
+	vdev->supported_ops = BIT_ULL(IOMMU_VDEVICE_OP_GET_ATTESTATION_FD) |
+			      BIT_ULL(IOMMU_VDEVICE_OP_SET_TDISP_STATE) |
+			      BIT_ULL(IOMMU_VDEVICE_OP_GUEST_REQUEST);
 	vdev->destroy = tio_vdevice_destroy;
 
 	return 0;
