@@ -177,6 +177,10 @@ struct iommufd_vdevice {
  *                   transition is safe. On success to LOCKED or RUN, @tdi_id
  *                   is set to the ID the TSM assigned to the TDI (left as is
  *                   otherwise). NULL if unsupported.
+ * @guest_request: Pass a guest request to the TSM and return the response
+ *                 in @rsp (capacity @rsp_cap) with its length in @rsp_len.
+ *                 @fw_err is the firmware error, valid on return even if
+ *                 the call failed. NULL if unsupported.
  * @attestation_file: Open a revocable CTLV file for this vDEVICE. Return a
  *                    file reference or an error pointer. The caller installs
  *                    or drops it. It must not pin the vDEVICE or its VM.
@@ -187,6 +191,8 @@ struct iommufd_vdevice {
  */
 struct iommufd_vdevice_ops {
 	struct file *(*attestation_file)(struct iommufd_vdevice *vdev);
+	int (*guest_request)(struct iommufd_vdevice *vdev, void *req, size_t req_len,
+			     void *rsp, size_t rsp_cap, size_t *rsp_len, u64 *fw_err);
 	int (*set_tdisp_state)(struct iommufd_vdevice *vdev,
 			       enum iommu_vdevice_tdisp_state state, u64 *tdi_id);
 };
