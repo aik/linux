@@ -409,11 +409,29 @@ static int dsm_create(struct tio_dsm *dsm)
 
 #define dsm_to_pdev(dsm)	((dsm)->tsm.base_tsm.pdev)
 
-static void dsm_conn_down(struct tio_dsm *dsm)
+/* DEV_DISCONNECT, forced if the graceful one fails (or at the system shutdown) */
+static void dsm_dev_disconnect(struct tio_dsm *dsm)
 {
 	bool force = SYSTEM_HALT <= system_state && system_state <= SYSTEM_RESTART;
 	struct tsm_dsm_tio *dev_data = &dsm->data;
 	int ret;
+
+	ret = sev_tio_dev_disconnect(dev_data, force);
+	ret = sev_tio_spdm_cmd(dsm, ret);
+	if (ret && !force) {
+		pci_warn(dsm_to_pdev(dsm), "DEV_DISCONNECT failed (%d, psp %x), forcing\n",
+			 ret, dev_data->psp_ret);
+		ret = sev_tio_dev_disconnect(dev_data, true);
+		ret = sev_tio_spdm_cmd(dsm, ret);
+		if (ret)
+			pci_warn(dsm_to_pdev(dsm), "Forced DEV_DISCONNECT failed (%d, psp %x)\n",
+				 ret, dev_data->psp_ret);
+	}
+}
+
+static void dsm_conn_down(struct tio_dsm *dsm)
+{
+	struct tsm_dsm_tio *dev_data = &dsm->data;
 
 	/*
 	 * The TDI of PF0 itself, if it was assigned. The TDIs of the other functions are
@@ -421,12 +439,7 @@ static void dsm_conn_down(struct tio_dsm *dsm)
 	 */
 	dsm_fn_destroy(dsm_to_pdev(dsm), &dsm->fn);
 
-	ret = sev_tio_dev_disconnect(dev_data, force);
-	ret = sev_tio_spdm_cmd(dsm, ret);
-	if (ret && !force) {
-		ret = sev_tio_dev_disconnect(dev_data, true);
-		sev_tio_spdm_cmd(dsm, ret);
-	}
+	dsm_dev_disconnect(dsm);
 
 	sev_tio_dev_reclaim(dev_data);
 	dsm_guest_bufs_free(dev_data);
@@ -524,22 +537,27 @@ static int dsm_conn_up(struct tio_dsm *dsm, unsigned int slot)
 
 	ret = dsm_get_certs(dsm);
 	if (ret)
-		goto free_exit;
+		goto disconnect_exit;
 
 	/* Measurements without a nonce, to have something to put to the transcript */
 	ret = dsm_measure(dsm, zero_nonce);
+	if (ret)
+		goto disconnect_exit;
 
 	if (!ide_do_not_recommended(pdev))
 		streams_enable(dev_data->ide);
 
 	ret = streams_register(dev_data->ide);
 	if (ret)
-		goto free_exit;
+		goto disconnect_exit;
 
 	dsm->connected = true;
 
 	return 0;
 
+disconnect_exit:
+	/* The device is connected: the PSP must close the SPDM session before the reclaim */
+	dsm_dev_disconnect(dsm);
 free_exit:
 	sev_tio_dev_reclaim(dev_data);
 	dsm_guest_bufs_free(dev_data);
