@@ -871,14 +871,24 @@ int sev_tio_save_output(struct tsm_dsm_tio *dev_data, u32 dobjid, u8 *type, void
 		goto unmap;
 
 	hdr_sz = SPDM_DOBJ_HDR_SIZE(hdr);
-	/* The output is written by the firmware but do not read beyond what was allocated */
-	if (hdr->length <= hdr_sz ||
-	    hdr->length > dev_data->output_len - sizeof(struct sla_buffer_hdr)) {
+	/*
+	 * The output is written by the firmware so do not trust it. The firmware has been
+	 * seen to count the length of the data without the header (as the old code assumed);
+	 * if the payload size says the header is counted too, believe that.
+	 */
+	if (buf->payload_sz && hdr->length == buf->payload_sz)
+		plen = hdr->length - min_t(size_t, hdr->length, hdr_sz);
+	else
+		plen = hdr->length;
+
+	if (!plen || hdr_sz + plen > dev_data->output_len - sizeof(struct sla_buffer_hdr)) {
+		pr_err("Bad data object \"%s\": length=%u payload=%u hdr=%zu output=%zu\n",
+		       dobj_str(hdr->id), hdr->length, buf->payload_sz, hdr_sz,
+		       dev_data->output_len);
 		ret = -EPROTO;
 		goto unmap;
 	}
 
-	plen = hdr->length - hdr_sz;
 	copy = kmemdup(SPDM_DOBJ_DATA(hdr), plen, GFP_KERNEL);
 	if (!copy) {
 		ret = -ENOMEM;
