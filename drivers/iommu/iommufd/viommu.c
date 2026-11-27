@@ -83,6 +83,12 @@ int iommufd_viommu_alloc_ioctl(struct iommufd_ucmd *ucmd)
 			rc = -EOPNOTSUPP;
 			goto out_put_idev;
 		}
+	} else {
+		iommu_dev = iommufd_device_get_iommu_dev(idev);
+		if (!iommu_dev) {
+			rc = -EOPNOTSUPP;
+			goto out_put_idev;
+		}
 	}
 
 	/*
