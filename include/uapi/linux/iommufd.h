@@ -1457,12 +1457,36 @@ struct iommu_vdevice_attestation_fd {
 };
 
 /**
+ * struct iommu_vdevice_guest_response - GUEST_REQUEST response header
+ * @fw_err: Firmware error of the request, zero if none
+ * @rsp_len: Length of the guest response following this header
+ * @reserved: Zero
+ *
+ * The response buffer of IOMMU_VDEVICE_OP_GUEST_REQUEST starts with this
+ * header, followed by @rsp_len bytes of the response of the TSM. The header is
+ * written even if the request failed so @fw_err can be examined.
+ */
+struct iommu_vdevice_guest_response {
+	__aligned_u64 fw_err;
+	__u32 rsp_len;
+	__u32 reserved;
+};
+
+#define IOMMU_VDEVICE_GUEST_REQUEST_MAX_LEN	4096
+
+/**
  * enum iommu_vdevice_ops - vDEVICE operations
  * @IOMMU_VDEVICE_OP_SET_TDISP_STATE: Change TDISP state using
  *                                 struct iommu_vdevice_op_set_tdisp_state.
  * @IOMMU_VDEVICE_OP_GET_ATTESTATION_FD: Return a CTLV endpoint FD in
  *                                    struct iommu_vdevice_attestation_fd.
  *                                    req_len and req_uptr must be zero.
+ * @IOMMU_VDEVICE_OP_GUEST_REQUEST: Pass a request of the guest to the TSM as is.
+ *                                  The request is req_len (1..
+ *                                  IOMMU_VDEVICE_GUEST_REQUEST_MAX_LEN) bytes at
+ *                                  req_uptr; resp_uptr gets
+ *                                  struct iommu_vdevice_guest_response and the
+ *                                  response, resp_len is the capacity of both.
  *
  * Further operations may be added. Unknown operations and operations not
  * supported by the vDEVICE return -EOPNOTSUPP.
@@ -1471,6 +1495,7 @@ enum iommu_vdevice_ops {
 	IOMMU_VDEVICE_OP_SET_TDISP_STATE = 0,
 	/* Values 1..3 were used by superseded development object operations. */
 	IOMMU_VDEVICE_OP_GET_ATTESTATION_FD = 4,
+	IOMMU_VDEVICE_OP_GUEST_REQUEST = 5,
 };
 
 /**

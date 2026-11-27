@@ -273,6 +273,65 @@ out_fd:
 	return ret;
 }
 
+static int iommufd_vdevice_guest_request(struct iommufd_vdevice *vdev,
+					 struct iommufd_ucmd *ucmd)
+{
+	struct iommu_vdevice_op *cmd = ucmd->cmd;
+	struct iommu_vdevice_guest_response hdr = {};
+	void __user *resp = u64_to_user_ptr(cmd->resp_uptr);
+	size_t rsp_cap, rsp_len = 0;
+	void *req, *rsp = NULL;
+	int ret;
+
+	if (!vdev->ops || !vdev->ops->guest_request)
+		return -EOPNOTSUPP;
+
+	if (!cmd->req_len || cmd->req_len > IOMMU_VDEVICE_GUEST_REQUEST_MAX_LEN ||
+	    cmd->resp_len < sizeof(hdr))
+		return -EINVAL;
+
+	rsp_cap = min_t(size_t, cmd->resp_len - sizeof(hdr),
+			IOMMU_VDEVICE_GUEST_REQUEST_MAX_LEN);
+
+	req = memdup_user(u64_to_user_ptr(cmd->req_uptr), cmd->req_len);
+	if (IS_ERR(req))
+		return PTR_ERR(req);
+
+	if (rsp_cap) {
+		rsp = kzalloc(rsp_cap, GFP_KERNEL);
+		if (!rsp) {
+			ret = -ENOMEM;
+			goto out_free_req;
+		}
+	}
+
+	ret = vdev->ops->guest_request(vdev, req, cmd->req_len, rsp, rsp_cap, &rsp_len,
+				       &hdr.fw_err);
+	if (ret)
+		rsp_len = 0;
+	if (WARN_ON_ONCE(rsp_len > rsp_cap))
+		rsp_len = 0;
+
+	/* The header tells the firmware error even if the request failed */
+	hdr.rsp_len = rsp_len;
+	if (copy_to_user(resp, &hdr, sizeof(hdr)) ||
+	    (rsp_len && copy_to_user(resp + sizeof(hdr), rsp, rsp_len))) {
+		ret = ret ?: -EFAULT;
+		goto out_free;
+	}
+
+	if (ret)
+		goto out_free;
+
+	cmd->resp_len = sizeof(hdr) + rsp_len;
+	ret = iommufd_ucmd_respond(ucmd, sizeof(*cmd));
+out_free:
+	kfree_sensitive(rsp);
+out_free_req:
+	kfree_sensitive(req);
+	return ret;
+}
+
 int iommufd_vdevice_op_ioctl(struct iommufd_ucmd *ucmd)
 {
 	struct iommu_vdevice_op *cmd = ucmd->cmd;
@@ -302,6 +361,9 @@ int iommufd_vdevice_op_ioctl(struct iommufd_ucmd *ucmd)
 		break;
 	case IOMMU_VDEVICE_OP_SET_TDISP_STATE:
 		ret = iommufd_vdevice_set_tdisp_state(vdev, ucmd);
+		break;
+	case IOMMU_VDEVICE_OP_GUEST_REQUEST:
+		ret = iommufd_vdevice_guest_request(vdev, ucmd);
 		break;
 	default:
 		ret = -EOPNOTSUPP;
