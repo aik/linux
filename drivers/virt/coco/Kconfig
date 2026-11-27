@@ -12,4 +12,5 @@ endif
 source "drivers/virt/coco/tdx-host/Kconfig"
 
 config TSM
-	bool
+	tristate "TSM Core"
+	default m

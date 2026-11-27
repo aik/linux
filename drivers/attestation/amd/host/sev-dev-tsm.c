@@ -6,6 +6,7 @@
 #include <linux/pci.h>
 #include <linux/sev-tio-evidence.h>
 #include <linux/device.h>
+#include <linux/iommufd.h>
 #include <linux/tsm.h>
 #include <linux/pci-doe.h>
 #include <linux/bitfield.h>
@@ -23,6 +24,7 @@
 MODULE_IMPORT_NS("PCI_IDE");
 MODULE_IMPORT_NS("ATTESTATION");
 MODULE_IMPORT_NS("CTLV");
+MODULE_IMPORT_NS("IOMMUFD");
 
 #define pdev_to_tio_dsm(pdev)	(container_of((pdev)->tsm, struct tio_dsm, tsm.base_tsm))
 
@@ -254,6 +256,27 @@ static struct pci_tsm *tio_pf0_probe(struct pci_dev *pdev, struct tsm_dev *tsmde
 	return &no_free_ptr(dsm)->tsm.base_tsm;
 }
 
+/*
+ * A function (VF/TDI) managed by the DSM of its PF0. It does not own any TIO state, the
+ * TDI is created when its vDEVICE asks for it; the context only links the device
+ * to its DSM so that the vIOMMU and the vDEVICE can find the TSM and the connection.
+ */
+static struct pci_tsm *tio_tdi_probe(struct pci_dev *pdev, struct tsm_dev *tsmdev)
+{
+	struct pci_tsm *tsm __free(kfree) = kzalloc_obj(*tsm);
+	int rc;
+
+	if (!tsm)
+		return NULL;
+
+	rc = pci_tsm_link_constructor(pdev, tsm, tsmdev);
+	if (rc)
+		return NULL;
+
+	pci_dbg(pdev, "TSM (sub-function) enabled\n");
+	return no_free_ptr(tsm);
+}
+
 static struct pci_tsm *dsm_probe(struct tsm_dev *tsmdev, struct pci_dev *pdev)
 {
 	/*
@@ -266,7 +289,7 @@ static struct pci_tsm *dsm_probe(struct tsm_dev *tsmdev, struct pci_dev *pdev)
 
 	if (is_pci_tsm_pf0(pdev))
 		return tio_pf0_probe(pdev, tsmdev);
-	return NULL;
+	return tio_tdi_probe(pdev, tsmdev);
 }
 
 static void dsm_remove(struct pci_tsm *tsm)
@@ -282,6 +305,8 @@ static void dsm_remove(struct pci_tsm *tsm)
 		dsm_evidence_free(dsm);
 		pci_tsm_pf0_destructor(&dsm->tsm);
 		kfree(dsm);
+	} else {
+		kfree(tsm);
 	}
 }
 
@@ -509,23 +534,31 @@ static int dsm_att_lock(struct tio_dsm *dsm)
 	return 0;
 }
 
+/* Puts the device certificates to the endpoint data */
+static int dsm_att_put_certs(struct tio_dsm *dsm, struct attestation_spdm_data *data)
+{
+	const u8 *der;
+	size_t der_len;
+	int ret;
+
+	if (!dsm->certs.data)
+		return 0;
+
+	ret = sev_tio_certs_to_der(dsm->certs.data, dsm->certs.len, &der, &der_len);
+	if (ret)
+		return ret;
+
+	return attestation_spdm_object_set(data, dsm->data.cert_slot, der, der_len);
+}
+
 /* Puts the device certificates and the measurements to the endpoint data */
 static int dsm_att_put_evidence(struct tio_dsm *dsm, struct attestation_spdm_data *data)
 {
 	int ret;
 
-	if (dsm->certs.data) {
-		const u8 *der;
-		size_t der_len;
-
-		ret = sev_tio_certs_to_der(dsm->certs.data, dsm->certs.len, &der, &der_len);
-		if (ret)
-			return ret;
-
-		ret = attestation_spdm_object_set(data, dsm->data.cert_slot, der, der_len);
-		if (ret)
-			return ret;
-	}
+	ret = dsm_att_put_certs(dsm, data);
+	if (ret)
+		return ret;
 
 	if (dsm->meas.data) {
 		ret = attestation_spdm_object_set(data, ATTESTATION_SPDM_MEASUREMENTS,
@@ -633,8 +666,91 @@ static const struct attestation_spdm_ops dsm_att_host_ops = {
 	.accept = dsm_att_accept,
 };
 
+/*
+ * The VMM object service of a vDEVICE: refreshes the measurements for the nonce of the
+ * guest and the TDISP interface report of the bound TDI, as asked by the VMM.
+ */
+static int dsm_att_collect_objects(struct attestation_spdm *spdm,
+				   const struct attestation_spdm_collection *request,
+				   struct attestation_spdm_data *data)
+{
+	struct tio_dsm *dsm = tio_att_to_dsm(spdm);
+	struct tsm_dsm_tio *dev_data = &dsm->data;
+	size_t len;
+	void *buf;
+	u8 type;
+	int ret;
+
+	ret = dsm_att_lock(dsm);
+	if (ret)
+		return ret;
+
+	if (!dsm->connected) {
+		ret = -ENODEV;
+		goto out;
+	}
+
+	/* The PSP uses the slot the session was set up with */
+	if (request->slot != dev_data->cert_slot) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	if (request->objects & BIT(ATTESTATION_SPDM_MEASUREMENTS)) {
+		ret = dsm_measure(dsm, request->nonce);
+		if (ret)
+			goto out;
+	}
+
+	if (request->objects & BIT(ATTESTATION_SPDM_REPORT)) {
+		if (!dsm->tdi) {
+			ret = -ENODEV;
+			goto out;
+		}
+
+		ret = sev_tio_tdi_report(dev_data, dsm->tdi);
+		ret = sev_tio_spdm_cmd(dsm, ret);
+		if (ret)
+			goto out;
+
+		ret = sev_tio_save_output(dev_data, SPDM_DOBJ_ID_REPORT, &type, &buf, &len);
+		if (ret)
+			goto out;
+
+		tio_dobj_replace(&dsm->report, buf, len);
+	}
+
+	/* The result replaces what was published, so always give all that is known */
+	ret = dsm_att_put_evidence(dsm, data);
+	if (ret)
+		goto out;
+
+	if (dsm->report.data)
+		ret = attestation_spdm_object_set(data, ATTESTATION_SPDM_REPORT, dsm->report.data,
+						  dsm->report.len);
+out:
+	dsm_att_unlock(dsm);
+
+	return ret;
+}
+
+/*
+ * The nonce of a measurements refresh is published with the result (spdm_collect()), so it
+ * is one of the objects of the endpoint, otherwise spdm_info_get() refuses the state (-EPROTO).
+ */
+#define DSM_ATT_OBJSVC_OBJECTS	(DSM_ATT_SLOTS | BIT(ATTESTATION_SPDM_MEASUREMENTS) | \
+				 BIT(ATTESTATION_SPDM_REPORT) | BIT(ATTESTATION_SPDM_NONCE))
+
+static const struct attestation_spdm_ops dsm_att_objsvc_ops = {
+	.role = ATTESTATION_SPDM_ROLE_OBJECT_SERVICE,
+	.supported_objects = DSM_ATT_OBJSVC_OBJECTS,
+	.supported_slots = DSM_ATT_SLOTS,
+	.collect_objects = dsm_att_collect_objects,
+};
+
 static struct tio_dsm_att *dsm_att_create(struct tio_dsm *dsm,
-					  const struct attestation_spdm_ops *ops)
+					  const struct attestation_spdm_ops *ops,
+					  bool anonymous)
 {
 	struct tio_dsm_att *att;
 	int ret;
@@ -644,7 +760,10 @@ static struct tio_dsm_att *dsm_att_create(struct tio_dsm *dsm,
 		return att;
 
 	att->dsm = dsm;
-	ret = attestation_register(&att->spdm.att);
+	if (anonymous)
+		ret = attestation_register_anonymous(&att->spdm.att);
+	else
+		ret = attestation_register(&att->spdm.att);
 	if (ret) {
 		attestation_put(&att->spdm.att);
 		return ERR_PTR(ret);
@@ -670,7 +789,7 @@ static int dsm_att_register(struct tio_dsm *dsm)
 {
 	struct tio_dsm_att *att;
 
-	att = dsm_att_create(dsm, &dsm_att_host_ops);
+	att = dsm_att_create(dsm, &dsm_att_host_ops, false);
 	if (IS_ERR(att))
 		return PTR_ERR(att);
 
@@ -683,6 +802,134 @@ static void dsm_att_unregister(struct tio_dsm *dsm)
 {
 	dsm_att_destroy(&dsm->host_att);
 }
+/*
+ * vIOMMU and vDEVICE: the VMM creates a vIOMMU of the TSM of the device and a vDEVICE
+ * for each device assigned to the guest. The vDEVICE keeps the DSM connected and gives
+ * the VMM the object service endpoint (as an FD, there can be many per DSM).
+ */
+struct tio_vdev {
+	struct iommufd_vdevice core; /* First */
+	bool ctx; /* The device holds a pci_tsm_context_get() reference */
+	struct tio_dsm_att *obj_att;
+};
+
+static size_t tio_viommu_get_size(struct device *dev, enum iommu_viommu_type type)
+{
+	return sizeof(struct iommufd_viommu);
+}
+
+static int tio_viommu_init(struct iommufd_viommu *viommu, struct device *dev,
+			   struct iommu_domain *parent, const struct iommu_user_data *user_data)
+{
+	/* No nesting parent and no driver data */
+// We disabled .flags = IOMMUFD_VIOMMU_NO_HWPT so parent must be not NULL
+	if (!parent || user_data)
+		return -EINVAL;
+
+	return 0;
+}
+
+static void tio_vdevice_destroy(struct iommufd_vdevice *vdev)
+{
+	struct tio_vdev *tv = container_of(vdev, struct tio_vdev, core);
+	struct pci_dev *pdev = to_pci_dev(iommufd_vdevice_to_device(vdev));
+
+	dsm_att_destroy(&tv->obj_att);
+	pci_tsm_context_put(pdev);
+	tv->ctx = false;
+}
+
+static struct file *tio_vdevice_attestation_file(struct iommufd_vdevice *vdev)
+{
+	struct tio_vdev *tv = container_of(vdev, struct tio_vdev, core);
+
+	if (!tv->obj_att)
+		return ERR_PTR(-EOPNOTSUPP);
+
+	return attestation_file_create(&tv->obj_att->spdm.att);
+}
+
+static const struct iommufd_vdevice_ops tio_vdevice_ops = {
+	.attestation_file = tio_vdevice_attestation_file,
+};
+
+static int tio_vdevice_init(struct iommufd_vdevice *vdev)
+{
+	struct tio_vdev *tv = container_of(vdev, struct tio_vdev, core);
+	struct device *dev = iommufd_vdevice_to_device(vdev);
+	struct pci_dev *pdev;
+	struct tio_dsm_att *att;
+	struct tio_dsm *dsm;
+	int ret;
+
+	if (!dev_is_pci(dev))
+		return 0;
+
+	pdev = to_pci_dev(dev);
+
+	/*
+	 * The vIOMMU holds the TSM and this module; require the device to be connected
+	 * to that very TSM, with its evidence accepted. The context blocks the PF0
+	 * disconnect until the vDEVICE is destroyed.
+	 */
+	ret = pci_tsm_context_get(pdev, vdev->viommu->tsm_dev);
+	if (ret)
+		/* Devices without a link TSM remain ordinary vdevices */
+		return ret == -EOPNOTSUPP ? 0 : ret;
+	tv->ctx = true;
+
+	dsm = pdev_to_tio_dsm(pdev->tsm->dsm_dev);
+
+	att = dsm_att_create(dsm, &dsm_att_objsvc_ops, true);
+	if (IS_ERR(att)) {
+		ret = PTR_ERR(att);
+		goto put_ctx;
+	}
+
+	/* The VMM can read the certificates before the first refresh of the measurements */
+	ret = dsm_att_lock(dsm);
+	if (ret)
+		goto destroy;
+
+	att->spdm.slot = dsm->data.cert_slot;
+	ret = dsm_att_put_certs(dsm, &att->spdm.data);
+	dsm_att_unlock(dsm);
+	if (ret)
+		goto destroy;
+
+	tv->obj_att = att;
+	vdev->ops = &tio_vdevice_ops;
+	vdev->supported_ops = BIT_ULL(IOMMU_VDEVICE_OP_GET_ATTESTATION_FD);
+	vdev->destroy = tio_vdevice_destroy;
+
+	return 0;
+
+destroy:
+	dsm_att_destroy(&att);
+put_ctx:
+	pci_tsm_context_put(pdev);
+	tv->ctx = false;
+
+	return ret;
+}
+
+static const struct iommufd_viommu_ops tio_viommu_ops = {
+//	.flags = IOMMUFD_VIOMMU_NO_HWPT,
+	.get_viommu_size = tio_viommu_get_size,
+	.viommu_init = tio_viommu_init,
+	.vdevice_size = VDEVICE_STRUCT_SIZE(struct tio_vdev, core),
+	.vdevice_init = tio_vdevice_init,
+};
+
+static const struct iommufd_viommu_ops *tio_viommu_get_ops(struct device *dev,
+							   enum iommu_viommu_type type)
+{
+	if (type != IOMMU_VIOMMU_TYPE_AMD_TSM)
+		return NULL;
+
+	return &tio_viommu_ops;
+}
+
 /*
  * connect() only makes the device known to the attestation: the SPDM session is set up
  * by authenticate and IDE is enabled by accept of the host endpoint.
@@ -715,6 +962,7 @@ static void dsm_disconnect(struct pci_dev *pdev)
 
 static const struct pci_tsm_ops sev_tsm_ops = {
 	.owner = THIS_MODULE,
+	.viommu_get_ops = tio_viommu_get_ops,
 	.probe = dsm_probe,
 	.remove = dsm_remove,
 	.connect = dsm_connect,
