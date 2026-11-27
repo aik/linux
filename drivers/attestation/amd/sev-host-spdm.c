@@ -187,14 +187,17 @@ static int dsm_att_collect_objects(struct attestation_spdm *spdm,
 				   struct attestation_spdm_data *data)
 {
 	struct tio_dsm *dsm = tio_att_to_dsm(spdm);
+	struct pci_dev *pdev = container_of(spdm, struct tio_dsm_att, spdm)->pdev;
 	struct tio_dsm_data *dev_data = &dsm->data;
+	struct tio_tdi_data *tdi_data;
 	int ret;
 
 	ret = dsm_att_lock(dsm);
 	if (ret)
 		return ret;
 
-	if (!dsm->connected) {
+	tdi_data = pdev ? pdev_to_tio_tdi_data(pdev) : NULL;
+	if (!dsm->connected || !tdi_data) {
 		ret = -ENODEV;
 		goto out;
 	}
@@ -212,12 +215,12 @@ static int dsm_att_collect_objects(struct attestation_spdm *spdm,
 	}
 
 	if (request->objects & BIT(ATTESTATION_SPDM_REPORT)) {
-		if (!dsm->tdi) {
+		if (!tdi_data->owner) {
 			ret = -ENODEV;
 			goto out;
 		}
 
-		ret = dsm->ops->tdi_report(dsm);
+		ret = dsm->ops->tdi_report(dsm, tdi_data);
 		if (ret)
 			goto out;
 	}
@@ -227,9 +230,9 @@ static int dsm_att_collect_objects(struct attestation_spdm *spdm,
 	if (ret)
 		goto out;
 
-	if (dsm->report.data)
-		ret = attestation_spdm_object_set(data, ATTESTATION_SPDM_REPORT, dsm->report.data,
-						  dsm->report.len);
+	if (tdi_data->report.data)
+		ret = attestation_spdm_object_set(data, ATTESTATION_SPDM_REPORT,
+						  tdi_data->report.data, tdi_data->report.len);
 out:
 	dsm_att_unlock(dsm);
 
@@ -251,8 +254,8 @@ const struct attestation_spdm_ops dsm_att_objsvc_ops = {
 };
 EXPORT_SYMBOL_GPL(dsm_att_objsvc_ops);
 
-struct tio_dsm_att *dsm_att_create(struct tio_dsm *dsm, const struct attestation_spdm_ops *ops,
-				   bool anonymous)
+struct tio_dsm_att *dsm_att_create(struct tio_dsm *dsm, struct pci_dev *pdev,
+				   const struct attestation_spdm_ops *ops, bool anonymous)
 {
 	struct tio_dsm_att *att;
 	int ret;
@@ -262,6 +265,7 @@ struct tio_dsm_att *dsm_att_create(struct tio_dsm *dsm, const struct attestation
 		return att;
 
 	att->dsm = dsm;
+	att->pdev = pdev;
 	if (anonymous)
 		ret = attestation_register_anonymous(&att->spdm.att);
 	else
@@ -293,7 +297,7 @@ int dsm_att_register(struct tio_dsm *dsm)
 {
 	struct tio_dsm_att *att;
 
-	att = dsm_att_create(dsm, &dsm_att_host_ops, false);
+	att = dsm_att_create(dsm, NULL, &dsm_att_host_ops, false);
 	if (IS_ERR(att))
 		return PTR_ERR(att);
 

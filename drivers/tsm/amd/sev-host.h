@@ -49,6 +49,9 @@ struct tio_dsm_data {
 	int psp_ret;
 	u8 cmd_data[SEV_TIO_MAX_COMMAND_LENGTH];
 	void *data_pg; /* Data page for DEV_STATUS/TDI_STATUS/TDI_INFO/ASID_FENCE */
+	/* Guest request (TDI_INFO_REQ etc.) pages, used one request at a time (DSM lock) */
+	void *guest_req_buf;
+	void *guest_resp_buf; /* Firmware page, the PSP writes the response */
 
 #define TIO_IDE_MAX_TC	8
 	struct pci_ide *ide[TIO_IDE_MAX_TC];
@@ -64,6 +67,29 @@ struct tio_dsm_att;
 struct tio_dsm;
 
 /*
+ * Per-function TDISP state, protected by the DSM lock. The storage lives
+ * with the PCI function, but the PSP context and report belong to the vDEVICE.
+ */
+struct tio_tdi_data {
+	/* Set after TDI_CREATE, even if TDI_BIND has not succeeded yet. */
+	struct iommufd_vdevice *owner;
+	struct tio_dobj report;
+	struct sla_addr_t tdi_ctx;
+	u64 gctx_paddr;
+	u32 asid;
+	bool unfence;
+	u64 mmio_reporting_offset;
+	/* Runtime FW generated TDI ID, valid after TDI_BIND; the guest has to use it */
+	u64 tdi_id;
+};
+
+/* TSM context of a function other than PF0, reached via pci_dev->tsm. */
+struct tio_tdi {
+	struct pci_tsm tsm;
+	struct tio_tdi_data data;
+};
+
+/*
  * What the attestation SPDM endpoints (the sev-host-spdm module) need from the TSM
  * (the sev-host-tio module), all are called with the DSM locked (dsm_att_lock()).
  */
@@ -75,8 +101,8 @@ struct tio_dsm_ops {
 	int (*conn_accept)(struct tio_dsm *dsm);
 	/* Refreshes the measurements (tio_dsm::meas) for @nonce */
 	int (*measure)(struct tio_dsm *dsm, const u8 nonce[32]);
-	/* Refreshes the TDISP interface report of the bound TDI (tio_dsm::report) */
-	int (*tdi_report)(struct tio_dsm *dsm);
+	/* Refreshes the TDISP interface report of the TDI (tio_tdi_data::report) */
+	int (*tdi_report)(struct tio_dsm *dsm, struct tio_tdi_data *tdi_data);
 };
 
 /* Describes TSM structure for PF0 pointed by pci_dev->tsm */
@@ -94,22 +120,25 @@ struct tio_dsm {
 	struct tio_dobj meas;
 	/* @meas holds the measurements log (the exchange), not just the response */
 	bool meas_log;
-	struct tio_dobj report;
-	/* The TDI which TDI_REPORT is run on; set by the TDI bind code */
-	struct tio_tdi_data *tdi;
+	/* PF0's own TDISP state, for when PF0 itself is assigned to a guest */
+	struct tio_tdi_data tdi_data;
 
 	/* Attestation endpoint for authentication of the device */
 	struct tio_dsm_att *host_att;
 };
 
-/* Describes TIO TDI, the context is created by TIO_TDI_CREATE */
-struct tio_tdi_data {
-	struct sla_addr_t tdi_ctx;
-	u64 gctx_paddr;
-	u32 asid;
-	bool unfence;
-	u64 mmio_reporting_offset;
-};
+#define pdev_to_tio_dsm(pdev)	(container_of((pdev)->tsm, struct tio_dsm, tsm.base_tsm))
+
+static inline struct tio_tdi_data *pdev_to_tio_tdi_data(struct pci_dev *pdev)
+{
+	if (!pdev->tsm)
+		return NULL;
+
+	if (is_pci_tsm_pf0(pdev))
+		return &pdev_to_tio_dsm(pdev)->tdi_data;
+
+	return &container_of(pdev->tsm, struct tio_tdi, tsm)->data;
+}
 
 /* Data object IDs */
 #define SPDM_DOBJ_ID_NONE		0
@@ -371,6 +400,8 @@ int sev_tio_asid_fence_status(struct tio_dsm_data *dev_data, u32 asid, bool *fen
 struct tio_dsm_att {
 	struct attestation_spdm spdm; /* First */
 	struct tio_dsm *dsm;
+	/* The function an object service endpoint serves (its TDI), NULL for the host one */
+	struct pci_dev *pdev;
 };
 
 #define dsm_to_pdev(dsm)	((dsm)->tsm.base_tsm.pdev)
@@ -385,8 +416,8 @@ struct attestation_spdm_ops;
 void dsm_att_unlock(struct tio_dsm *dsm);
 int dsm_att_lock(struct tio_dsm *dsm);
 int dsm_att_put_certs(struct tio_dsm *dsm, struct attestation_spdm_data *data);
-struct tio_dsm_att *dsm_att_create(struct tio_dsm *dsm, const struct attestation_spdm_ops *ops,
-				   bool anonymous);
+struct tio_dsm_att *dsm_att_create(struct tio_dsm *dsm, struct pci_dev *pdev,
+				   const struct attestation_spdm_ops *ops, bool anonymous);
 void dsm_att_destroy(struct tio_dsm_att **attp);
 int dsm_att_register(struct tio_dsm *dsm);
 void dsm_att_unregister(struct tio_dsm *dsm);
