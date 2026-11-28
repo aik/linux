@@ -178,16 +178,28 @@ static u8 streams_setup(struct pci_ide **ide, u8 *ids)
 	return tc_mask;
 }
 
+/*
+ * A registered stream has a name. Both functions can be called any number of times: streams
+ * are registered when connecting (or when accepting if that did not happen) and unregistered
+ * with whatever teardown path, a stream left registered keeps its Stream ID reserved.
+ */
 static int streams_register(struct pci_ide **ide)
 {
 	int ret = 0, i;
 
 	for (i = 0; i < TIO_IDE_MAX_TC; ++i) {
-		if (ide[i]) {
+		if (ide[i] && !ide[i]->name) {
 			ret = pci_ide_stream_register(ide[i]);
 			if (ret)
 				break;
 		}
+	}
+
+	if (ret) {
+		/* Unwind what this call has registered */
+		while (--i >= 0)
+			if (ide[i] && ide[i]->name)
+				pci_ide_stream_unregister(ide[i]);
 	}
 
 	return ret;
@@ -196,7 +208,7 @@ static int streams_register(struct pci_ide **ide)
 static void streams_unregister(struct pci_ide **ide)
 {
 	for (int i = 0; i < TIO_IDE_MAX_TC; ++i)
-		if (ide[i])
+		if (ide[i] && ide[i]->name)
 			pci_ide_stream_unregister(ide[i]);
 }
 
@@ -445,8 +457,7 @@ static void dsm_conn_down(struct tio_dsm *dsm)
 	dsm_guest_bufs_free(dev_data);
 
 	streams_disable(dev_data->ide);
-	if (dsm->accepted)
-		streams_unregister(dev_data->ide);
+	streams_unregister(dev_data->ide);
 	streams_teardown(dev_data->ide);
 
 	dsm->connected = false;
@@ -563,6 +574,7 @@ free_exit:
 	dsm_guest_bufs_free(dev_data);
 
 	streams_disable(dev_data->ide);
+	streams_unregister(dev_data->ide);
 	dsm_evidence_free(dsm);
 ide_free_exit:
 
