@@ -1393,12 +1393,33 @@ put_ctx:
 	return ret;
 }
 
+/*
+ * A VFIO guest_memfd MMIO provider attaches to the vDEVICE of the device. The MMIO of
+ * a TDI is validated by the guest (MMIO_VALIDATE) into the RMP, so unlike an RMM vDEVICE
+ * there is no handle for KVM to keep: just require the vDEVICE to belong to the VM which
+ * asks and to hold the TSM connection (tio_vdevice_init() sets ->ctx only for those).
+ * Called with vdev->mmio_lock held.
+ */
+static int tio_vdevice_get_mmio_owner(struct iommufd_vdevice *vdev, struct kvm *kvm,
+				      unsigned long *owner)
+{
+	struct tio_vdev *tv = container_of(vdev, struct tio_vdev, core);
+
+	if (!tv->ctx || !vdev->viommu->kvm_file ||
+	    file_to_kvm_x86(vdev->viommu->kvm_file) != kvm)
+		return -EINVAL;
+
+	*owner = 0;
+	return 0;
+}
+
 static const struct iommufd_viommu_ops tio_viommu_ops = {
 //	.flags = IOMMUFD_VIOMMU_NO_HWPT,
 	.get_viommu_size = tio_viommu_get_size,
 	.viommu_init = tio_viommu_init,
 	.vdevice_size = VDEVICE_STRUCT_SIZE(struct tio_vdev, core),
 	.vdevice_init = tio_vdevice_init,
+	.vdevice_get_mmio_owner = tio_vdevice_get_mmio_owner,
 };
 
 static const struct iommufd_viommu_ops *tio_viommu_get_ops(struct device *dev,

@@ -30,6 +30,8 @@
 #include <asm/msr.h>
 #include <asm/sev.h>
 
+#include <linux/guest_memfd.h>
+
 #include "mmu.h"
 #include "x86.h"
 #include "svm.h"
@@ -2949,7 +2951,7 @@ static int snp_decommission_context(struct kvm *kvm)
 {
 	struct kvm_sev_info *sev = to_kvm_sev_info(kvm);
 	struct sev_data_snp_addr data = {};
-	int ret;
+	int ret, psp_ret = 0;
 
 	/* If context is not created then do nothing */
 	if (!sev->snp_context)
@@ -2958,10 +2960,10 @@ static int snp_decommission_context(struct kvm *kvm)
 	/* Do the decommision, which will unbind the ASID from the SNP context */
 	data.address = __sme_pa(sev->snp_context);
 	down_write(&sev_deactivate_lock);
-	ret = sev_do_cmd(SEV_CMD_SNP_DECOMMISSION, &data, NULL);
+	ret = sev_do_cmd(SEV_CMD_SNP_DECOMMISSION, &data, &psp_ret);
 	up_write(&sev_deactivate_lock);
 
-	if (WARN_ONCE(ret, "Failed to release guest context, ret %d", ret))
+	if (WARN_ONCE(ret, "Failed to release guest context, ret %d, psp_ret %#x", ret, psp_ret))
 		return ret;
 
 	snp_free_firmware_page(sev->snp_context);
@@ -4396,6 +4398,23 @@ request_invalid:
 	return 1; /* resume guest */
 }
 
+/*
+ * Device memory (MMIO of a TDISP device) in guest_memfd is only for SNP guests, whose
+ * RMP covers it (see MMIO_VALIDATE). The VM type is fixed at VM creation, no SEV lock needed.
+ */
+bool sev_gmem_device_supported(struct kvm *kvm)
+{
+	return kvm->arch.vm_type == KVM_X86_SNP_VM;
+}
+
+/* Remember which vDEVICE owns the MMIO of the slot, called before the slot is published. */
+void sev_gmem_device_bind(struct kvm_memory_slot *slot,
+			  const struct guest_memfd_device_binding *binding)
+{
+	slot->arch.device.owner = binding->owner;
+	slot->arch.device.vdev_id = binding->vdev_id;
+}
+
 static int snp_complete_sev_tio_bind(struct kvm_vcpu *vcpu)
 {
 	struct vcpu_svm *svm = to_svm(vcpu);
@@ -4445,6 +4464,74 @@ static int snp_sev_tio_op(struct kvm_vcpu *vcpu, u64 exit_info_1, u64 exit_info_
 	return 0; /* Exit KVM */
 }
 
+/*
+ * Secure MMIO: the MMIO ranges are backed by guest_memfd with a device memory
+ * provider (GUEST_MEMFD_PFN_MMIO), the PFNs are resolved via the memslot.
+ * PFNs which cannot be resolved (BAR holes, probably MSI-X frames) are skipped.
+ */
+static int rmp_mmio_update(struct kvm_vcpu *vcpu, gfn_t gfn, size_t len, bool private)
+{
+	struct kvm_memory_slot *slot = kvm_vcpu_gfn_to_memslot(vcpu, gfn);
+	struct kvm_sev_info *sev = to_kvm_sev_info(vcpu->kvm);
+	int ret = 0;
+
+	if (!slot)
+		return -ENODEV;
+
+	for (phys_addr_t off = 0; off < len; off += PAGE_SIZE) {
+		gfn_t g = gfn + (off >> PAGE_SHIFT);
+		kvm_pfn_t pfn;
+
+		if (kvm_gmem_get_mmio_pfn(vcpu->kvm, slot, g, &pfn)) {
+			pr_debug("%s: gfn %llx has no MMIO PFN (MSI-X?), skipping\n",
+				 __func__, g);
+			continue;
+		}
+
+		if (private)
+			ret = rmp_make_private_mmio(pfn, gfn_to_gpa(g), sev->asid);
+		else
+			ret = rmp_make_shared_mmio(pfn);
+
+		if (ret)
+			break;
+	}
+
+	return ret;
+}
+
+static int rmp_mmio_reclaim(struct kvm_vcpu *vcpu, gfn_t gfn, size_t len)
+{
+	struct kvm_memory_slot *slot = kvm_vcpu_gfn_to_memslot(vcpu, gfn);
+	struct sev_data_snp_page_reclaim data = {};
+	int ret = 0, fw_err;
+
+	if (!slot)
+		return -EINVAL;
+
+	for (phys_addr_t off = 0; off < len; off += PAGE_SIZE) {
+		gfn_t g = gfn + (off >> PAGE_SHIFT);
+		kvm_pfn_t pfn;
+		int rc;
+
+		if (kvm_gmem_get_mmio_pfn(vcpu->kvm, slot, g, &pfn)) {
+			pr_debug("%s: gfn %llx has no MMIO PFN (MSI-X?), skipping\n",
+				 __func__, g);
+			continue;
+		}
+
+		data.paddr = __sme_set(pfn << PAGE_SHIFT);
+		rc = sev_do_cmd(SEV_CMD_SNP_PAGE_RECLAIM, &data, &fw_err);
+		if (rc) {
+			pr_err("Failed reclaim %llx, rc=%d fw=0x%x\n",
+			       pfn << PAGE_SHIFT, rc, fw_err);
+			ret = rc;
+		}
+	}
+
+	return ret;
+}
+
 static int snp_complete_sev_tio_guest_request(struct kvm_vcpu *vcpu)
 {
 	struct vcpu_svm *svm = to_svm(vcpu);
@@ -4464,6 +4551,29 @@ static int snp_complete_sev_tio_guest_request(struct kvm_vcpu *vcpu)
 
 	if (msg_type == TIO_MSG_TDI_INFO_REQ) {
 		vcpu->arch.regs[VCPU_REGS_RDX] = vcpu->run->vmgexit.tio_req.tdi_status;
+	} else if (msg_type == TIO_MSG_MMIO_VALIDATE_REQ) {
+		size_t len = (size_t)SVM_VMGEXIT_SEV_TIO_GR_MMIO_NUM(vcpu->arch.regs[VCPU_REGS_RCX]) << PAGE_SHIFT;
+		gfn_t gfn = SVM_VMGEXIT_SEV_TIO_GR_MMIO_GFN(vcpu->arch.regs[VCPU_REGS_RDX]);
+		bool private = SVM_VMGEXIT_SEV_TIO_GR_MMIO_PRIVATE(vcpu->arch.regs[VCPU_REGS_RDX]);
+
+		/* The PSP is done with the (immutable) MMIO RMP entries, reclaim them */
+		ret = rmp_mmio_reclaim(vcpu, gfn, len);
+		if (ret) {
+			ghcb_set_sw_exit_info_2(svm->sev_es.ghcb,
+						SNP_GUEST_ERR(SNP_GUEST_VMM_ERR_RMP_RECLAIM, 0));
+			return 1;
+		}
+
+		if (!private) {
+			ret = rmp_mmio_update(vcpu, gfn, len, false);
+			if (ret) {
+				pr_err_ratelimited("Failed to update MMIO RMP for gfn=%llx, ret=%d\n",
+						   gfn, ret);
+				ghcb_set_sw_exit_info_2(svm->sev_es.ghcb,
+					SNP_GUEST_ERR(SNP_GUEST_VMM_ERR_RMP_MMIO_UPD, 0));
+				return 1;
+			}
+		}
 	}
 
 	ghcb_set_sw_exit_info_2(svm->sev_es.ghcb,
@@ -4495,7 +4605,7 @@ static int snp_sev_tio_guest_request(struct kvm_vcpu *vcpu, gpa_t req_gpa, gpa_t
 
 	vcpu->run->exit_reason = KVM_EXIT_VMGEXIT;
 	vcpu->run->vmgexit.type = KVM_USER_VMGEXIT_TIO_REQ;
-	vcpu->run->vmgexit.tio_req.guest_rid = vcpu->arch.regs[VCPU_REGS_RCX];
+	vcpu->run->vmgexit.tio_req.guest_rid = SVM_VMGEXIT_SEV_TIO_GR_MMIO_ADDR(vcpu->arch.regs[VCPU_REGS_RCX]);
 	vcpu->run->vmgexit.tio_req.flags = 0;
 	if (msg_type == TIO_MSG_TDI_INFO_REQ) {
 		u64 param = vcpu->arch.regs[VCPU_REGS_RDX];
@@ -4509,18 +4619,34 @@ static int snp_sev_tio_guest_request(struct kvm_vcpu *vcpu, gpa_t req_gpa, gpa_t
 		if (param & SVM_VMGEXIT_SEV_TIO_GR_INFO_REPORT)
 			vcpu->run->vmgexit.tio_req.flags |= KVM_USER_VMGEXIT_TIO_REQ_FLAG_PARAM_REPORT;
 	} else if (msg_type == TIO_MSG_MMIO_VALIDATE_REQ) {
-		/*
-		 * TODO: secure MMIO needs the RMP entries of the MMIO range to be set up
-		 * (and guest_memfd/VFIO MMIO backing) before the PSP validates them. That
-		 * is not implemented yet, pass the request on and let the PSP decide.
-		 */
-		if (SVM_VMGEXIT_SEV_TIO_GR_MMIO_PRIVATE(vcpu->arch.regs[VCPU_REGS_RDX]))
+		size_t len = (size_t)SVM_VMGEXIT_SEV_TIO_GR_MMIO_NUM(vcpu->arch.regs[VCPU_REGS_RCX]) << PAGE_SHIFT;
+		gfn_t gfn = SVM_VMGEXIT_SEV_TIO_GR_MMIO_GFN(vcpu->arch.regs[VCPU_REGS_RDX]);
+		bool private = SVM_VMGEXIT_SEV_TIO_GR_MMIO_PRIVATE(vcpu->arch.regs[VCPU_REGS_RDX]);
+
+		/* Always make the RMP entries immutable for the PSP, even for shared */
+		ret = rmp_mmio_update(vcpu, gfn, len, true);
+		if (ret) {
+			pr_err_ratelimited("Failed to update MMIO RMP for gfn=%llx, ret=%d\n", gfn, ret);
+			ghcb_set_sw_exit_info_2(svm->sev_es.ghcb,
+						SNP_GUEST_ERR(SNP_GUEST_VMM_ERR_RMP_MMIO_UPD, 0));
+			/* FIXME: do not trigger snp_disable_vmpck() */
+			return 1;
+		}
+
+		if (private)
 			vcpu->run->vmgexit.tio_req.flags |= KVM_USER_VMGEXIT_TIO_REQ_FLAG_MMIO_VALIDATE;
 
-		vcpu->run->vmgexit.tio_req.gpa = vcpu->arch.regs[VCPU_REGS_RDX];
+		/*
+		 * The private/shared attribute of the MMIO range is kept by the
+		 * guest_memfd, userspace updates it (KVM_SET_MEMORY_ATTRIBUTES2) when it
+		 * handles this exit.
+		 */
+		vcpu->run->vmgexit.tio_req.gpa = gfn << PAGE_SHIFT;
 	} else if (msg_type == TIO_MSG_MMIO_CONFIG_REQ) {
+		gfn_t gfn = SVM_VMGEXIT_SEV_TIO_GR_MMIO_GFN(vcpu->arch.regs[VCPU_REGS_RDX]);
+
 		vcpu->run->vmgexit.tio_req.flags |= KVM_USER_VMGEXIT_TIO_REQ_FLAG_MMIO_CONFIG;
-		vcpu->run->vmgexit.tio_req.gpa = vcpu->arch.regs[VCPU_REGS_RDX];
+		vcpu->run->vmgexit.tio_req.gpa = gfn << PAGE_SHIFT;
 	} else if (msg_type == TIO_MSG_SDTE_WRITE_REQ) {
 		u64 flags = vcpu->arch.regs[VCPU_REGS_RDX];
 

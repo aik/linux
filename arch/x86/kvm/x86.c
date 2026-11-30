@@ -10735,6 +10735,22 @@ bool kvm_arch_no_poll(struct kvm_vcpu *vcpu)
 }
 
 #ifdef CONFIG_KVM_GUEST_MEMFD
+/*
+ * guest_memfd lives in kvm.ko while the vendor code is in kvm-amd.ko/kvm-intel.ko,
+ * so a __weak default overridden by the vendor module does not work here: ask the
+ * vendor through kvm_x86_ops instead.
+ */
+bool kvm_arch_gmem_device_supported(struct kvm *kvm)
+{
+	return kvm_x86_call(gmem_device_supported)(kvm);
+}
+
+void kvm_arch_gmem_device_bind(struct kvm_memory_slot *slot,
+			       const struct guest_memfd_device_binding *binding)
+{
+	kvm_x86_call(gmem_device_bind)(slot, binding);
+}
+
 bool kvm_arch_supports_gmem_init_shared(struct kvm *kvm)
 {
 	/*

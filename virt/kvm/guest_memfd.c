@@ -1984,7 +1984,13 @@ int kvm_gmem_get_pfn(struct kvm *kvm, struct kvm_memory_slot *slot,
 	if (ret)
 		goto out;
 
-	if (kvm_gmem_is_private_mem(inode, index) && kvm_arch_has_gmem_convert())
+	/*
+	 * MMIO PFNs are not RAM: their RMP entries are managed by the
+	 * architecture's secure MMIO flow (e.g. SEV-TIO MMIO_VALIDATE), do not
+	 * turn them into private RAM pages here.
+	 */
+	if (!(handle.pfn_attrs & GUEST_MEMFD_PFN_MMIO) &&
+	    kvm_gmem_is_private_mem(inode, index) && kvm_arch_has_gmem_convert())
 		ret = kvm_arch_gmem_make_private(kvm, gfn, handle.pfn,
 						 (kvm_pfn_t)1 << handle.max_order);
 
@@ -1998,6 +2004,51 @@ out:
 	return ret;
 }
 EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_gmem_get_pfn);
+
+/**
+ * kvm_gmem_get_mmio_pfn - Look up the PFN of a guest_memfd MMIO page
+ * @kvm: KVM instance
+ * @slot: memslot bound to a guest_memfd with device memory
+ * @gfn: guest frame to look up
+ * @pfn: Receives the MMIO PFN
+ *
+ * Unlike kvm_gmem_get_pfn() this does not convert the page to private, it is
+ * meant for architecture code which sets up secure MMIO (RMP entries) itself.
+ *
+ * Return: 0 on success, -ENODEV if @gfn is not backed by guest_memfd MMIO,
+ * another negative error if the PFN is not available (e.g. a hole in the BAR).
+ */
+int kvm_gmem_get_mmio_pfn(struct kvm *kvm, struct kvm_memory_slot *slot,
+			  gfn_t gfn, kvm_pfn_t *pfn)
+{
+	pgoff_t index = kvm_gmem_get_index(slot, gfn);
+	struct guest_memfd_handle handle;
+	struct inode *inode;
+	int ret;
+
+	CLASS(gmem_get_file, file)(slot);
+	if (!file)
+		return -ENODEV;
+
+	inode = file_inode(file);
+	filemap_invalidate_lock_shared(inode->i_mapping);
+
+	ret = kvm_gmem_resolve_pfn(file, slot, index, &handle);
+	if (ret)
+		goto out;
+
+	if (handle.pfn_attrs & GUEST_MEMFD_PFN_MMIO)
+		*pfn = handle.pfn;
+	else
+		ret = -ENODEV;
+
+	gmem_unlock_handle(&handle);
+	gmem_put_handle(&handle);
+out:
+	filemap_invalidate_unlock_shared(inode->i_mapping);
+	return ret;
+}
+EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_gmem_get_mmio_pfn);
 
 #ifdef CONFIG_HAVE_KVM_ARCH_GMEM_POPULATE
 

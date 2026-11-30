@@ -5618,6 +5618,8 @@ struct kvm_x86_ops svm_x86_ops __initdata = {
 	.gmem_make_shared = sev_gmem_make_shared,
 	.gmem_invalidate_range = sev_gmem_invalidate_range,
 	.gmem_max_mapping_level = sev_gmem_max_mapping_level,
+	.gmem_device_supported = sev_gmem_device_supported,
+	.gmem_device_bind = sev_gmem_device_bind,
 #endif
 	.check_emulate_instruction = svm_check_emulate_instruction,
 
