@@ -159,6 +159,10 @@ KVM_X86_OP_OPTIONAL(gmem_make_shared)
 KVM_X86_OP_OPTIONAL(gmem_invalidate_range)
 #endif
 KVM_X86_OP_OPTIONAL_RET0(gmem_max_mapping_level)
+#ifdef CONFIG_KVM_GUEST_MEMFD
+KVM_X86_OP_OPTIONAL_RET0(gmem_device_supported)
+KVM_X86_OP_OPTIONAL(gmem_device_bind)
+#endif
 #endif
 
 #undef KVM_X86_OP

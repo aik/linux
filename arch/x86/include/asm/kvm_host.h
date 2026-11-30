@@ -1034,10 +1034,19 @@ struct kvm_lpage_info {
 	int disallow_lpage;
 };
 
+struct guest_memfd_device_binding;
+
 struct kvm_arch_memory_slot {
 	struct kvm_rmap_head *rmap[KVM_NR_PAGE_SIZES];
 	struct kvm_lpage_info *lpage_info[KVM_NR_PAGE_SIZES - 1];
 	unsigned short *gfn_write_track;
+#ifdef CONFIG_KVM_GUEST_MEMFD
+	/* Set by gmem_device_bind() for slots backed by guest_memfd device memory. */
+	struct {
+		unsigned long owner;
+		u64 vdev_id;
+	} device;
+#endif
 };
 
 /* Hyper-V synthetic debugger (SynDbg)*/
@@ -1752,6 +1761,11 @@ struct kvm_x86_ops {
 	void (*gmem_invalidate_range)(struct kvm *kvm, struct kvm_gfn_range *range);
 #endif
 	int (*gmem_max_mapping_level)(struct kvm *kvm, kvm_pfn_t pfn, bool is_private);
+#ifdef CONFIG_KVM_GUEST_MEMFD
+	bool (*gmem_device_supported)(struct kvm *kvm);
+	void (*gmem_device_bind)(struct kvm_memory_slot *slot,
+				 const struct guest_memfd_device_binding *binding);
+#endif
 };
 
 struct kvm_x86_nested_ops {

@@ -2654,6 +2654,8 @@ static inline u64 kvm_gmem_get_supported_flags(struct kvm *kvm)
 
 int kvm_gmem_get_pfn(struct kvm *kvm, struct kvm_memory_slot *slot,
 		     gfn_t gfn, kvm_pfn_t *pfn, int *max_order);
+int kvm_gmem_get_mmio_pfn(struct kvm *kvm, struct kvm_memory_slot *slot,
+			  gfn_t gfn, kvm_pfn_t *pfn);
 #else
 static inline int kvm_gmem_get_pfn(struct kvm *kvm,
 				   struct kvm_memory_slot *slot, gfn_t gfn,
@@ -2661,6 +2663,13 @@ static inline int kvm_gmem_get_pfn(struct kvm *kvm,
 {
 	KVM_BUG_ON(1, kvm);
 	return -EIO;
+}
+
+static inline int kvm_gmem_get_mmio_pfn(struct kvm *kvm,
+					struct kvm_memory_slot *slot,
+					gfn_t gfn, kvm_pfn_t *pfn)
+{
+	return -ENODEV;
 }
 #endif /* CONFIG_KVM_GUEST_MEMFD */
 
