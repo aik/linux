@@ -4607,6 +4607,7 @@ static int snp_sev_tio_guest_request(struct kvm_vcpu *vcpu, gpa_t req_gpa, gpa_t
 	vcpu->run->vmgexit.type = KVM_USER_VMGEXIT_TIO_REQ;
 	vcpu->run->vmgexit.tio_req.guest_rid = SVM_VMGEXIT_SEV_TIO_GR_MMIO_ADDR(vcpu->arch.regs[VCPU_REGS_RCX]);
 	vcpu->run->vmgexit.tio_req.flags = 0;
+	vcpu->run->vmgexit.tio_req.mmio_npages = 0;
 	if (msg_type == TIO_MSG_TDI_INFO_REQ) {
 		u64 param = vcpu->arch.regs[VCPU_REGS_RDX];
 
@@ -4639,9 +4640,10 @@ static int snp_sev_tio_guest_request(struct kvm_vcpu *vcpu, gpa_t req_gpa, gpa_t
 		/*
 		 * The private/shared attribute of the MMIO range is kept by the
 		 * guest_memfd, userspace updates it (KVM_SET_MEMORY_ATTRIBUTES2) when it
-		 * handles this exit.
+		 * handles this exit: FLAG_MMIO_VALIDATE set means private, clear - shared.
 		 */
 		vcpu->run->vmgexit.tio_req.gpa = gfn << PAGE_SHIFT;
+		vcpu->run->vmgexit.tio_req.mmio_npages = len >> PAGE_SHIFT;
 	} else if (msg_type == TIO_MSG_MMIO_CONFIG_REQ) {
 		gfn_t gfn = SVM_VMGEXIT_SEV_TIO_GR_MMIO_GFN(vcpu->arch.regs[VCPU_REGS_RDX]);
 

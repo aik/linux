@@ -169,6 +169,7 @@ struct kvm_user_vmgexit {
 			__u64 rsp_spa;		/* in */
 			__u64 gpa;		/* MMIO or vTOM */
 			__s32 fw_err;		/* out */
+			__u32 mmio_npages;	/* in: MMIO_VALIDATE, 4K pages at @gpa */
 		} tio_req;
 
 #define KVM_USER_SVM_VMGEXIT_SEV_TIO_OP_BIND	0
