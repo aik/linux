@@ -394,18 +394,13 @@ static int mmio_validate_range(struct sev_tio_guest *tio, struct pci_dev *pdev,
 	return 0;
 }
 
-static void tio_tdi_mmio_invalidate(struct pci_dev *pdev, struct sev_tio_guest *tio,
-				    uint64_t tdi_id)
+/* Makes the PSP drop the validation of the ranges of @mmio */
+static void tio_mmio_invalidate_ranges(struct pci_dev *pdev, struct sev_tio_guest *tio,
+				       uint64_t tdi_id, struct pci_tsm_mmio *mmio)
 {
-	struct pci_tsm *tsm = pdev->tsm;
 	u16 mmio_status;
 	u64 fw_err = 0;
 	int i = 0, rc = 0;
-	struct pci_tsm_devsec *devsec_tsm = to_pci_tsm_devsec(tsm);
-	struct pci_tsm_mmio *mmio = devsec_tsm->mmio;
-
-	if (!mmio)
-		return;
 
 	pci_notice(pdev, "MMIO invalidate");
 
@@ -434,6 +429,19 @@ static void tio_tdi_mmio_invalidate(struct pci_dev *pdev, struct sev_tio_guest *
 		pci_notice(pdev, "MMIO #%d %llx..%llx invalidated\n",
 			   range_id, res->start, res->end);
 	}
+}
+
+static void tio_tdi_mmio_invalidate(struct pci_dev *pdev, struct sev_tio_guest *tio,
+				    uint64_t tdi_id)
+{
+	struct pci_tsm *tsm = pdev->tsm;
+	struct pci_tsm_devsec *devsec_tsm = to_pci_tsm_devsec(tsm);
+	struct pci_tsm_mmio *mmio = devsec_tsm->mmio;
+
+	if (!mmio)
+		return;
+
+	tio_mmio_invalidate_ranges(pdev, tio, tdi_id, mmio);
 
 	pci_tsm_mmio_teardown(devsec_tsm->mmio);
 	kfree(devsec_tsm->mmio);
@@ -447,7 +455,7 @@ static int tio_tdi_mmio_validate(struct pci_dev *pdev, struct sev_tio_guest *tio
 	struct pci_tsm *tsm = pdev->tsm;
 	u16 mmio_status;
 	u64 fw_err = 0;
-	int i, rc = 0;
+	int i, n = 0, rc = 0;
 	struct pci_tsm_mmio *mmio __free(kfree) =
 		pci_tsm_mmio_alloc_report(pdev, gtdi->report.data, gtdi->report.len);
 
@@ -456,6 +464,12 @@ static int tio_tdi_mmio_validate(struct pci_dev *pdev, struct sev_tio_guest *tio
 
 	pci_notice(pdev, "MMIO validate");
 
+	/*
+	 * A range the PSP does not validate stays shared, it is not an error: the host has
+	 * no PFNs for MSI-X and the size of it cannot be told for sure (the device interface
+	 * report may not flag it), so let the PSP decide. Only the validated ranges stay in
+	 * @mmio, compacted at the front.
+	 */
 	for (i = 0; i < mmio->nr; ++i) {
 		struct pci_tsm_mmio_entry *entry = pci_tsm_mmio_entry(mmio, i);
 		struct resource *res = &entry->res;
@@ -470,30 +484,45 @@ static int tio_tdi_mmio_validate(struct pci_dev *pdev, struct sev_tio_guest *tio
 		}
 
 		mmio_status = 0;
+		fw_err = 0;
 		rc = mmio_validate_range(tio, pdev, tdi_id, range_id, res->start,
 					 resource_size(res), false, &fw_err, &mmio_status);
 		if (rc || fw_err != SEV_RET_SUCCESS || mmio_status != MMIO_VALIDATE_SUCCESS) {
-			pci_err(pdev, "MMIO #%d %llx..%llx validation failed 0x%llx %d\n",
+			pci_err(pdev, "MMIO #%d %llx..%llx validation failed 0x%llx %d, left shared\n",
 				range_id, res->start, res->end, fw_err, mmio_status);
+			rc = 0;
 			continue;
 		}
 
 		pci_notice(pdev, "MMIO #%d %llx..%llx validated\n", range_id, res->start, res->end);
+		if (n != i)
+			mmio->mmio[n] = mmio->mmio[i];
+		++n;
+	}
+	mmio->nr = n;
+
+	if (!rc && !n) {
+		pci_err(pdev, "No MMIO range to validate\n");
+		rc = -EBADR;
 	}
 
-	if (!rc) {
-		rc = pci_tsm_mmio_setup(pdev, mmio);
-		if (!rc) {
-			struct pci_tsm_devsec *devsec_tsm = to_pci_tsm_devsec(tsm);
-
-			devsec_tsm->mmio = no_free_ptr(mmio);
-		}
+	if (rc) {
+		/* Not set up as encrypted yet, only the PSP side is to be undone */
+		tio_mmio_invalidate_ranges(pdev, tio, tdi_id, mmio);
+		return rc;
 	}
 
-	if (rc)
-		tio_tdi_mmio_invalidate(pdev, tio, tdi_id);
+	rc = pci_tsm_mmio_setup(pdev, mmio);
+	if (rc) {
+		tio_mmio_invalidate_ranges(pdev, tio, tdi_id, mmio);
+		return rc;
+	}
 
-	return rc;
+	struct pci_tsm_devsec *devsec_tsm = to_pci_tsm_devsec(tsm);
+
+	devsec_tsm->mmio = no_free_ptr(mmio);
+
+	return 0;
 }
 
 struct sdte {
