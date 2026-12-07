@@ -150,11 +150,17 @@ int sev_tio_op(u32 guest_rid, unsigned int op, u64 *fw_err, u64 *tdi_id)
 			return -EPERM;
 
 		if (op == SVM_VMGEXIT_SEV_TIO_OP_RUN) {
-			if (atomic_inc_return(&sev_tio_devices_num) == 1) {
-				ret = alloc_iommu_tlb_flush_ghcb_pages();
-				if (ret)
-					return ret;
-			}
+			/*
+			 * Allocate before bumping sev_tio_devices_num: the page
+			 * state changes done while allocating would otherwise
+			 * call ghcb_flush_iommu_tlb() with no per-CPU page yet
+			 * and terminate the guest (GHCB_TERM_IOMMUTLB_FLUSH).
+			 */
+			ret = alloc_iommu_tlb_flush_ghcb_pages();
+			if (ret)
+				return ret;
+
+			atomic_inc(&sev_tio_devices_num);
 		} else if (atomic_dec_return(&sev_tio_devices_num) == 0) {
 			/* Do cleanup or leave it like this? */
 		}
