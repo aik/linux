@@ -604,12 +604,18 @@ static int vfio_basic_config_write(struct vfio_pci_core_device *vdev, int pos,
 		 * Check BME and Memory Enable changes while holding memory_lock
 		 * for write, before updating hardware or vconfig. Return an
 		 * error rather than silently masking a rejected write.
+		 * Memory Enable cannot change at all, Bus Master Enable can be
+		 * set (the guest enables DMA of a TDI after it is accepted) but
+		 * not cleared.
 		 */
 		old_cmd = (phys_cmd & ~PCI_COMMAND_MEMORY) |
 			  (le16_to_cpu(*virt_cmd) & PCI_COMMAND_MEMORY);
 		enable_bits_changed = (old_cmd ^ new_cmd) &
 				      (PCI_COMMAND_MASTER | PCI_COMMAND_MEMORY);
-		if (enable_bits_changed && !vfio_pci_bar_state_change_allowed(vdev)) {
+		if (((enable_bits_changed & PCI_COMMAND_MEMORY) ||
+		     ((enable_bits_changed & PCI_COMMAND_MASTER) &&
+		      !(new_cmd & PCI_COMMAND_MASTER))) &&
+		    !vfio_pci_bar_state_change_allowed(vdev)) {
 			count = -EBUSY;
 			goto out_unlock;
 		}
