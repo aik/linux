@@ -914,13 +914,17 @@ static int tio_guest_accept(struct pci_dev *pdev)
 		return -ENODEV;
 	}
 
-	int ret = tio_tdi_sdte_write(pdev, tio, gtdi->tdi_id, 0, false); // Mark everything "shared"
+	/*
+	 * RUN first: the PSP refuses TDI_BIND (the one moving the TDI to RUN) with
+	 * SEV_RET_IN_USE if the SDTE is valid already.
+	 */
+	int ret = sev_tio_op(ghcb_tio_sbdfn(pdev), SVM_VMGEXIT_SEV_TIO_OP_RUN, &fw_err, NULL);
 	if (ret)
 		return ret;
 
-	ret = sev_tio_op(ghcb_tio_sbdfn(pdev), SVM_VMGEXIT_SEV_TIO_OP_RUN, &fw_err, NULL);
+	ret = tio_tdi_sdte_write(pdev, tio, gtdi->tdi_id, 0, false); // Mark everything "shared"
 	if (ret)
-		return ret;
+		goto stop_tdi;
 
 	ret = tio_tdi_mmio_validate(pdev, tio, gtdi->tdi_id);
 	if (ret)
