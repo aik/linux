@@ -277,14 +277,16 @@ int DOMAIN_NS(for_each)(struct iommu_domain *domain, iommu_domain_ops_for_each_f
 {
 	struct pt_iommu *iommu_table =
 		container_of(domain, struct pt_iommu, domain);
-	struct pt_range range = {};
+	struct pt_range range;
 	struct __do_for_each_walk_s s = { .domain = domain, .fn = fn, .arg = arg };
-	int ret;
 
-	ret = make_range(common_from_iommu(iommu_table), &range, domain->geometry.aperture_start,
-			128 * SZ_1T);
-	if (ret)
-		return ret;
+	/*
+	 * Walk everything the table currently covers. A table with
+	 * PT_FEAT_DYNAMIC_TOP only spans what its top level covers (it grows when
+	 * higher IOVAs get mapped), so asking for a fixed huge range fails the range
+	 * check with -ERANGE for any table smaller than that.
+	 */
+	range = pt_all_range(common_from_iommu(iommu_table));
 
 	return pt_walk_range(&range, __for_each, &s);
 }
