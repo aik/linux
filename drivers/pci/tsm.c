@@ -9,6 +9,7 @@
 #define dev_fmt(fmt) "PCI/TSM: " fmt
 
 #include <linux/bitfield.h>
+#include <linux/dma-mapping.h>
 #include <linux/ioport.h>
 #include <linux/iommufd.h>
 #include <linux/jiffies.h>
@@ -338,7 +339,7 @@ int pci_tsm_dma_prepare(struct pci_dev *pdev)
 		goto out;
 	}
 
-	if (!device_cc_accepted(&pdev->dev)) {
+	if (!dev_dma_cc_private(&pdev->dev)) {
 		ret = -EACCES;
 		goto out;
 	}
@@ -917,7 +918,7 @@ static void pci_tsm_unlock(struct pci_dev *pdev)
 			  "unlock attempted on driver attached device\n"))
 		return;
 
-	device_cc_reject(&pdev->dev);
+	dma_set_cc_private(&pdev->dev, false);
 	to_pci_tsm_ops(pdev->tsm)->unlock(pdev->tsm);
 	pdev->tsm = NULL;
 }
