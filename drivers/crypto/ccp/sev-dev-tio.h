@@ -31,7 +31,7 @@ struct tsm_spdm {
 };
 
 /* Describes TIO device */
-struct tsm_dsm_tio {
+struct tio_dsm_data {
 	u8 cert_slot;
 	struct sla_addr_t dev_ctx;
 	struct sla_addr_t req;
@@ -56,7 +56,7 @@ struct tsm_dsm_tio {
 /* Describes TSM structure for PF0 pointed by pci_dev->tsm */
 struct tio_dsm {
 	struct pci_tsm_pf0 tsm;
-	struct tsm_dsm_tio data;
+	struct tio_dsm_data data;
 	struct sev_device *sev;
 };
 
@@ -112,12 +112,12 @@ struct sev_tio_status {
 } __packed;
 
 int sev_tio_init_locked(void *tio_status_page);
-int sev_tio_continue(struct tsm_dsm_tio *dev_data);
+int sev_tio_continue(struct tio_dsm_data *dev_data);
 
-int sev_tio_dev_create(struct tsm_dsm_tio *dev_data, u16 device_id, u16 root_port_id,
+int sev_tio_dev_create(struct tio_dsm_data *dev_data, u16 device_id, u16 root_port_id,
 		       u8 segment_id);
-int sev_tio_dev_connect(struct tsm_dsm_tio *dev_data, u8 tc_mask, u8 ids[8], u8 cert_slot);
-int sev_tio_dev_disconnect(struct tsm_dsm_tio *dev_data, bool force);
-int sev_tio_dev_reclaim(struct tsm_dsm_tio *dev_data);
+int sev_tio_dev_connect(struct tio_dsm_data *dev_data, u8 tc_mask, u8 ids[8], u8 cert_slot);
+int sev_tio_dev_disconnect(struct tio_dsm_data *dev_data, bool force);
+int sev_tio_dev_reclaim(struct tio_dsm_data *dev_data);
 
 #endif	/* __PSP_SEV_TIO_H__ */

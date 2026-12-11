@@ -532,7 +532,7 @@ static int sla_expand(struct sla_addr_t *sla, size_t *len)
 }
 
 static int sev_tio_do_cmd(int cmd, void *data, size_t data_len, int *psp_ret,
-			  struct tsm_dsm_tio *dev_data)
+			  struct tio_dsm_data *dev_data)
 {
 	int rc;
 
@@ -604,7 +604,7 @@ static int sev_tio_do_cmd(int cmd, void *data, size_t data_len, int *psp_ret,
 	return rc;
 }
 
-int sev_tio_continue(struct tsm_dsm_tio *dev_data)
+int sev_tio_continue(struct tio_dsm_data *dev_data)
 {
 	struct spdm_dobj_hdr_resp *resp_hdr;
 	int ret;
@@ -628,7 +628,7 @@ int sev_tio_continue(struct tsm_dsm_tio *dev_data)
 	return 0;
 }
 
-static void spdm_ctrl_init(struct spdm_ctrl *ctrl, struct tsm_dsm_tio *dev_data)
+static void spdm_ctrl_init(struct spdm_ctrl *ctrl, struct tio_dsm_data *dev_data)
 {
 	ctrl->req = dev_data->req;
 	ctrl->resp = dev_data->resp;
@@ -636,7 +636,7 @@ static void spdm_ctrl_init(struct spdm_ctrl *ctrl, struct tsm_dsm_tio *dev_data)
 	ctrl->output = dev_data->output;
 }
 
-static void spdm_ctrl_free(struct tsm_dsm_tio *dev_data)
+static void spdm_ctrl_free(struct tio_dsm_data *dev_data)
 {
 	struct sev_tio_status *tio_status = to_tio_status(dev_data);
 	struct tsm_spdm *spdm = &dev_data->spdm;
@@ -658,7 +658,7 @@ static void spdm_ctrl_free(struct tsm_dsm_tio *dev_data)
 	dev_data->output.sla = 0;
 }
 
-static int spdm_ctrl_alloc(struct tsm_dsm_tio *dev_data)
+static int spdm_ctrl_alloc(struct tio_dsm_data *dev_data)
 {
 	struct sev_tio_status *tio_status = to_tio_status(dev_data);
 	struct tsm_spdm *spdm = &dev_data->spdm;
@@ -736,7 +736,7 @@ int sev_tio_init_locked(void *tio_status_page)
 	return 0;
 }
 
-int sev_tio_dev_create(struct tsm_dsm_tio *dev_data, u16 device_id,
+int sev_tio_dev_create(struct tio_dsm_data *dev_data, u16 device_id,
 		       u16 root_port_id, u8 segment_id)
 {
 	struct sev_tio_status *tio_status = to_tio_status(dev_data);
@@ -775,7 +775,7 @@ free_ctx_exit:
 	return ret;
 }
 
-int sev_tio_dev_reclaim(struct tsm_dsm_tio *dev_data)
+int sev_tio_dev_reclaim(struct tio_dsm_data *dev_data)
 {
 	struct sev_tio_status *tio_status = to_tio_status(dev_data);
 	struct sev_data_tio_dev_reclaim r = {
@@ -802,7 +802,7 @@ int sev_tio_dev_reclaim(struct tsm_dsm_tio *dev_data)
 	return ret;
 }
 
-int sev_tio_dev_connect(struct tsm_dsm_tio *dev_data, u8 tc_mask, u8 ids[8], u8 cert_slot)
+int sev_tio_dev_connect(struct tio_dsm_data *dev_data, u8 tc_mask, u8 ids[8], u8 cert_slot)
 {
 	struct sev_data_tio_dev_connect connect = {
 		.length = sizeof(connect),
@@ -831,7 +831,7 @@ int sev_tio_dev_connect(struct tsm_dsm_tio *dev_data, u8 tc_mask, u8 ids[8], u8 
 			      &dev_data->psp_ret, dev_data);
 }
 
-int sev_tio_dev_disconnect(struct tsm_dsm_tio *dev_data, bool force)
+int sev_tio_dev_disconnect(struct tio_dsm_data *dev_data, bool force)
 {
 	struct sev_data_tio_dev_disconnect dc = {
 		.length = sizeof(dc),

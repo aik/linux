@@ -27,7 +27,7 @@ MODULE_IMPORT_NS("PCI_IDE");
 
 static int sev_tio_spdm_cmd(struct tio_dsm *dsm, int ret)
 {
-	struct tsm_dsm_tio *dev_data = &dsm->data;
+	struct tio_dsm_data *dev_data = &dsm->data;
 	struct tsm_spdm *spdm = &dev_data->spdm;
 
 	/* Check the main command handler response before entering the loop */
@@ -273,7 +273,7 @@ static int dsm_create(struct tio_dsm *dsm)
 static int dsm_connect(struct pci_dev *pdev)
 {
 	struct tio_dsm *dsm = pdev_to_tio_dsm(pdev);
-	struct tsm_dsm_tio *dev_data = &dsm->data;
+	struct tio_dsm_data *dev_data = &dsm->data;
 	u8 ids[TIO_IDE_MAX_TC];
 	u8 tc_mask;
 	int ret;
@@ -322,7 +322,7 @@ static void dsm_disconnect(struct pci_dev *pdev)
 {
 	bool force = SYSTEM_HALT <= system_state && system_state <= SYSTEM_RESTART;
 	struct tio_dsm *dsm = pdev_to_tio_dsm(pdev);
-	struct tsm_dsm_tio *dev_data = &dsm->data;
+	struct tio_dsm_data *dev_data = &dsm->data;
 	int ret;
 
 	ret = sev_tio_dev_disconnect(dev_data, force);
