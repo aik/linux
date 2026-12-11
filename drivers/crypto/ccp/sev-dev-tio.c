@@ -15,7 +15,8 @@
 #include "sev-dev-tio.h"
 
 #define to_tio_status(dev_data)	\
-		(container_of((dev_data), struct tio_dsm, data)->sev->tio_status)
+		(&tsm_dev_to_tio_host(container_of((dev_data), \
+		struct tio_dsm, data)->tsm.base_tsm.tsm_dev)->status)
 
 #define SLA_PAGE_TYPE_DATA	0
 #define SLA_PAGE_TYPE_SCATTER	1
@@ -700,40 +701,56 @@ free_spdm_exit:
 	return ret;
 }
 
-int sev_tio_init_locked(void *tio_status_page)
+int sev_tio_init_locked(struct sev_tio_status *t)
 {
-	struct sev_tio_status *tio_status = tio_status_page;
+	struct sev_tio_status *tio_status;
 	struct sev_data_tio_status data_status = {
 		.length = sizeof(data_status),
 	};
 	int ret, psp_ret;
 
-	data_status.status_paddr = __psp_pa(tio_status_page);
+	struct page *page = __snp_alloc_firmware_pages(GFP_KERNEL_ACCOUNT | __GFP_ZERO,
+						       0, true);
+	tio_status = page ? page_address(page) : NULL;
+	if (!tio_status)
+		return -ENOMEM;
+
+	data_status.status_paddr = __psp_pa(tio_status);
 	ret = __sev_do_cmd_locked(SEV_CMD_TIO_STATUS, &data_status, &psp_ret);
 	if (ret)
-		return ret;
+		goto free_exit;
 
 	if (tio_status->length < offsetofend(struct sev_tio_status, tdictx_size) ||
-	    tio_status->reserved)
-		return -EFAULT;
+	    tio_status->reserved) {
+		ret = -EFAULT;
+		goto free_exit;
+	}
 
-	if (!tio_status->tio_en && !tio_status->tio_init_done)
-		return -ENOENT;
+	if (!tio_status->tio_en && !tio_status->tio_init_done) {
+		ret = -ENOENT;
+		goto free_exit;
+	}
 
-	if (tio_status->tio_init_done)
-		return -EBUSY;
+	if (tio_status->tio_init_done) {
+		ret = -EBUSY;
+		goto free_exit;
+	}
 
 	struct sev_data_tio_init ti = { .length = sizeof(ti) };
 
 	ret = __sev_do_cmd_locked(SEV_CMD_TIO_INIT, &ti, &psp_ret);
 	if (ret)
-		return ret;
+		goto free_exit;
 
 	ret = __sev_do_cmd_locked(SEV_CMD_TIO_STATUS, &data_status, &psp_ret);
 	if (ret)
-		return ret;
+		goto free_exit;
 
-	return 0;
+	memcpy(t, tio_status, sizeof(*t));
+
+free_exit:
+	__snp_free_firmware_pages(page, 0, true);
+	return ret;
 }
 
 int sev_tio_dev_create(struct tio_dsm_data *dev_data, u16 device_id,

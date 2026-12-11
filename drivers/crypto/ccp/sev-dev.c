@@ -450,7 +450,7 @@ cleanup:
 	return rc;
 }
 
-static struct page *__snp_alloc_firmware_pages(gfp_t gfp_mask, int order, bool locked)
+struct page *__snp_alloc_firmware_pages(gfp_t gfp_mask, int order, bool locked)
 {
 	unsigned long npages = 1ul << order, paddr;
 	struct sev_device *sev;
@@ -485,7 +485,7 @@ void *snp_alloc_firmware_page(gfp_t gfp_mask)
 }
 EXPORT_SYMBOL_GPL(snp_alloc_firmware_page);
 
-static void __snp_free_firmware_pages(struct page *page, int order, bool locked)
+void __snp_free_firmware_pages(struct page *page, int order, bool locked)
 {
 	struct sev_device *sev = psp_master->sev_data;
 	unsigned long paddr, npages = 1ul << order;
@@ -1652,26 +1652,8 @@ static int __sev_snp_init_locked(int *error, unsigned int max_snp_asid)
 	atomic_notifier_chain_register(&panic_notifier_list,
 				       &snp_panic_notifier);
 
-	if (data.tio_en) {
-		struct page *page;
-
-		/*
-		 * This executes with the sev_cmd_mutex held so down the stack
-		 * snp_reclaim_pages(locked=false) might be needed (which is extremely
-		 * unlikely) but will cause a deadlock.
-		 * Instead of exporting __snp_alloc_firmware_pages(), allocate a page
-		 * for this one call here.
-		 */
-		page = __snp_alloc_firmware_pages(GFP_KERNEL_ACCOUNT | __GFP_ZERO,
-						  0, true);
-		if (page) {
-			void *tio_status = page_address(page);
-
-			sev_tsm_init_locked(sev, tio_status);
-
-			__snp_free_firmware_pages(page, 0, true);
-		}
-	}
+	if (data.tio_en)
+		sev_tsm_init_locked(sev);
 
 	sev_es_tmr_size = SNP_TMR_SIZE;
 
@@ -3010,8 +2992,7 @@ static void sev_firmware_shutdown(struct sev_device *sev)
 	 * Calling without sev_cmd_mutex held as TSM will likely try disconnecting
 	 * IDE and this ends up calling sev_do_cmd() which locks sev_cmd_mutex.
 	 */
-	if (sev->tio_status)
-		sev_tsm_uninit(sev);
+	sev_tsm_uninit(sev);
 
 	/*
 	 * Remove the sysfs interface before taking the sev_cmd_mutex.
@@ -3025,9 +3006,6 @@ static void sev_firmware_shutdown(struct sev_device *sev)
 	mutex_lock(&sev_cmd_mutex);
 
 	__sev_firmware_shutdown(sev, false);
-
-	kfree(sev->tio_status);
-	sev->tio_status = NULL;
 
 	mutex_unlock(&sev_cmd_mutex);
 }

@@ -34,8 +34,6 @@ struct sev_misc_dev {
 	struct miscdevice misc;
 };
 
-struct sev_tio_status;
-
 struct sev_device {
 	struct device *dev;
 	struct psp_device *psp;
@@ -66,9 +64,6 @@ struct sev_device {
 
 	struct sev_user_data_snp_status snp_plat_status;
 	struct snp_feature_info snp_feat_info_0;
-
-	struct tsm_dev *tsmdev;
-	struct sev_tio_status *tio_status;
 };
 
 int sev_dev_init(struct psp_device *psp);
@@ -82,7 +77,10 @@ void sev_pci_exit(void);
 struct page *snp_alloc_hv_fixed_pages(unsigned int num_2mb_pages);
 void snp_free_hv_fixed_pages(struct page *page);
 
-void sev_tsm_init_locked(struct sev_device *sev, void *tio_status_page);
+void sev_tsm_init_locked(struct sev_device *sev);
 void sev_tsm_uninit(struct sev_device *sev);
+
+struct page *__snp_alloc_firmware_pages(gfp_t gfp_mask, int order, bool locked);
+void __snp_free_firmware_pages(struct page *page, int order, bool locked);
 
 #endif /* __SEV_DEV_H */

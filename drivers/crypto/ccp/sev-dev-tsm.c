@@ -12,16 +12,10 @@
 #include <asm/sev-common.h>
 #include <asm/sev.h>
 
-#include "psp-dev.h"
 #include "sev-dev.h"
 #include "sev-dev-tio.h"
 
 MODULE_IMPORT_NS("PCI_IDE");
-
-#define dev_to_sp(dev)		((struct sp_device *)dev_get_drvdata(dev))
-#define dev_to_psp(dev)		((struct psp_device *)(dev_to_sp(dev)->psp_data))
-#define dev_to_sev(dev)		((struct sev_device *)(dev_to_psp(dev)->sev_data))
-#define tsm_dev_to_sev(tsmdev)	dev_to_sev((tsmdev)->dev.parent)
 
 #define pdev_to_tio_dsm(pdev)	(container_of((pdev)->tsm, struct tio_dsm, tsm.base_tsm))
 
@@ -205,7 +199,7 @@ static int stream_alloc(struct pci_dev *pdev, struct pci_ide **ide,
 	return 0;
 }
 
-static struct pci_tsm *tio_pf0_probe(struct pci_dev *pdev, struct sev_device *sev)
+static struct pci_tsm *tio_pf0_probe(struct pci_dev *pdev, struct tsm_dev *tsmdev)
 {
 	struct tio_dsm *dsm __free(kfree) = kzalloc_obj(*dsm);
 	int rc;
@@ -213,21 +207,22 @@ static struct pci_tsm *tio_pf0_probe(struct pci_dev *pdev, struct sev_device *se
 	if (!dsm)
 		return NULL;
 
-	rc = pci_tsm_pf0_constructor(pdev, &dsm->tsm, sev->tsmdev);
+	rc = pci_tsm_pf0_constructor(pdev, &dsm->tsm, tsmdev);
 	if (rc)
 		return NULL;
 
 	pci_dbg(pdev, "TSM enabled\n");
-	dsm->sev = sev;
 	return &no_free_ptr(dsm)->tsm.base_tsm;
 }
 
 static struct pci_tsm *dsm_probe(struct tsm_dev *tsmdev, struct pci_dev *pdev)
 {
-	struct sev_device *sev = tsm_dev_to_sev(tsmdev);
+	/* tsm_register() makes the TSM device visible before dev_set_drvdata() */
+	if (!tsm_dev_to_tio_host(tsmdev))
+		return NULL;
 
 	if (is_pci_tsm_pf0(pdev))
-		return tio_pf0_probe(pdev, sev);
+		return tio_pf0_probe(pdev, tsmdev);
 	return NULL;
 }
 
@@ -346,18 +341,40 @@ static const struct pci_tsm_ops sev_tsm_ops = {
 	.disconnect = dsm_disconnect,
 };
 
-void sev_tsm_init_locked(struct sev_device *sev, void *tio_status_page)
+static int match_sev_tio_tsm(struct device *dev, const void *data)
 {
-	struct sev_tio_status *t = kzalloc_obj(*t);
+	struct tsm_dev *tsmdev = container_of(dev, struct tsm_dev, dev);
+
+	return dev->class && !strcmp(dev->class->name, "tsm") &&
+	       tsmdev->pci_ops == &sev_tsm_ops;
+}
+
+static struct tsm_dev *sev_tio_find_tsm(struct device *psp)
+{
+	struct device *dev = device_find_child(psp, NULL, match_sev_tio_tsm);
+
+	return dev ? container_of(dev, struct tsm_dev, dev) : NULL;
+}
+
+void sev_tsm_init_locked(struct sev_device *sev)
+{
+	struct tio_host *host __free(kfree) = kzalloc_obj(*host);
+	struct sev_tio_status *t;
 	struct tsm_dev *tsmdev;
 	int ret;
 
-	WARN_ON(sev->tio_status);
-
-	if (!t)
+	if (!host)
 		return;
 
-	ret = sev_tio_init_locked(tio_status_page);
+	t = &host->status;
+	tsmdev = sev_tio_find_tsm(sev->dev);
+	if (WARN_ON(tsmdev)) {
+		put_device(&tsmdev->dev);
+		return;
+	}
+
+	t = &host->status;
+	ret = sev_tio_init_locked(t);
 	if (ret) {
 		pr_warn("SEV-TIO STATUS failed with %d\n", ret);
 		goto error_exit;
@@ -367,7 +384,7 @@ void sev_tsm_init_locked(struct sev_device *sev, void *tio_status_page)
 	if (IS_ERR(tsmdev))
 		goto error_exit;
 
-	memcpy(t, tio_status_page, sizeof(*t));
+	dev_set_drvdata(&tsmdev->dev, no_free_ptr(host));
 
 	pr_notice("SEV-TIO status: EN=%d INIT_DONE=%d rq=%d..%d rs=%d..%d "
 		  "scr=%d..%d out=%d..%d dev=%d tdi=%d algos=%x\n",
@@ -379,21 +396,25 @@ void sev_tsm_init_locked(struct sev_device *sev, void *tio_status_page)
 		  t->devctx_size, t->tdictx_size,
 		  t->tio_crypto_alg);
 
-	sev->tsmdev = tsmdev;
-	sev->tio_status = t;
-
 	return;
 
 error_exit:
 	pr_err("Failed to enable SEV-TIO: ret=%d en=%d initdone=%d SEV=%d\n",
 	       ret, t->tio_en, t->tio_init_done, boot_cpu_has(X86_FEATURE_SEV));
-	kfree(t);
 }
 
 void sev_tsm_uninit(struct sev_device *sev)
 {
-	if (sev->tsmdev)
-		tsm_unregister(sev->tsmdev);
+	struct tsm_dev *tsmdev;
+	struct tio_host *host;
 
-	sev->tsmdev = NULL;
+	tsmdev = sev_tio_find_tsm(sev->dev);
+	if (!tsmdev)
+		return;
+
+	host = tsm_dev_to_tio_host(tsmdev);
+
+	tsm_unregister(tsmdev);
+	put_device(&tsmdev->dev);
+	kfree(host);
 }
