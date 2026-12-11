@@ -2998,8 +2998,7 @@ static void sev_firmware_shutdown(struct sev_device *sev)
 	 * Calling without sev_cmd_mutex held as TSM will likely try disconnecting
 	 * IDE and this ends up calling sev_do_cmd() which locks sev_cmd_mutex.
 	 */
-	if (sev->tio_status)
-		sev_tsm_uninit(sev);
+	sev_tsm_uninit(sev);
 
 	/*
 	 * Remove the sysfs interface before taking the sev_cmd_mutex.
@@ -3013,9 +3012,6 @@ static void sev_firmware_shutdown(struct sev_device *sev)
 	mutex_lock(&sev_cmd_mutex);
 
 	__sev_firmware_shutdown(sev, false);
-
-	kfree(sev->tio_status);
-	sev->tio_status = NULL;
 
 	mutex_unlock(&sev_cmd_mutex);
 }

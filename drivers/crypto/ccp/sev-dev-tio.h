@@ -57,7 +57,6 @@ struct tsm_dsm_tio {
 struct tio_dsm {
 	struct pci_tsm_pf0 tsm;
 	struct tsm_dsm_tio data;
-	struct sev_device *sev;
 };
 
 /* Data object IDs */
@@ -110,6 +109,14 @@ struct sev_tio_status {
 	u32 tio_crypto_alg;
 	u8 reserved2[12];
 } __packed;
+
+/* Describes a SEV-TIO host TSM, it is the driver data of the TSM device */
+struct tio_host {
+	struct sev_tio_status status;
+};
+
+/* Set by sev_tsm_init_locked(), see dsm_probe() for when it is not set yet */
+#define tsm_dev_to_tio_host(tsmdev)	((struct tio_host *)dev_get_drvdata(&(tsmdev)->dev))
 
 int sev_tio_init_locked(void *tio_status_page);
 int sev_tio_continue(struct tsm_dsm_tio *dev_data);

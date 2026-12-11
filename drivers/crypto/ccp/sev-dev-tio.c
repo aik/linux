@@ -15,7 +15,7 @@
 #include "sev-dev-tio.h"
 
 #define to_tio_status(dev_data)	\
-		(container_of((dev_data), struct tio_dsm, data)->sev->tio_status)
+		(&tsm_dev_to_tio_host(container_of((dev_data), struct tio_dsm, data)->tsm.base_tsm.tsm_dev)->status)
 
 #define SLA_PAGE_TYPE_DATA	0
 #define SLA_PAGE_TYPE_SCATTER	1

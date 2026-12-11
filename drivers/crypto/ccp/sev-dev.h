@@ -34,8 +34,6 @@ struct sev_misc_dev {
 	struct miscdevice misc;
 };
 
-struct sev_tio_status;
-
 struct sev_device {
 	struct device *dev;
 	struct psp_device *psp;
@@ -66,9 +64,6 @@ struct sev_device {
 
 	struct sev_user_data_snp_status snp_plat_status;
 	struct snp_feature_info snp_feat_info_0;
-
-	struct tsm_dev *tsmdev;
-	struct sev_tio_status *tio_status;
 };
 
 int sev_dev_init(struct psp_device *psp);
