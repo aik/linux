@@ -847,16 +847,3 @@ int sev_tio_dev_disconnect(struct tsm_dsm_tio *dev_data, bool force)
 	return sev_tio_do_cmd(SEV_CMD_TIO_DEV_DISCONNECT, &dc, sizeof(dc),
 			      &dev_data->psp_ret, dev_data);
 }
-
-int sev_tio_cmd_buffer_len(int cmd)
-{
-	switch (cmd) {
-	case SEV_CMD_TIO_STATUS:		return sizeof(struct sev_data_tio_status);
-	case SEV_CMD_TIO_INIT:			return sizeof(struct sev_data_tio_init);
-	case SEV_CMD_TIO_DEV_CREATE:		return sizeof(struct sev_data_tio_dev_create);
-	case SEV_CMD_TIO_DEV_RECLAIM:		return sizeof(struct sev_data_tio_dev_reclaim);
-	case SEV_CMD_TIO_DEV_CONNECT:		return sizeof(struct sev_data_tio_dev_connect);
-	case SEV_CMD_TIO_DEV_DISCONNECT:	return sizeof(struct sev_data_tio_dev_disconnect);
-	default:				return 0;
-	}
-}

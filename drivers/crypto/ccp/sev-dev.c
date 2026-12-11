@@ -200,7 +200,7 @@ static int sev_wait_cmd_ioc(struct sev_device *sev,
 	return 0;
 }
 
-static int sev_cmd_buffer_len(int cmd)
+static int sev_cmd_buffer_len(int cmd, void *data)
 {
 	switch (cmd) {
 	case SEV_CMD_INIT:			return sizeof(struct sev_data_init);
@@ -253,7 +253,14 @@ static int sev_cmd_buffer_len(int cmd)
 	case SEV_CMD_SNP_COMMIT:		return sizeof(struct sev_data_snp_commit);
 	case SEV_CMD_SNP_FEATURE_INFO:		return sizeof(struct sev_data_snp_feature_info);
 	case SEV_CMD_SNP_VLEK_LOAD:		return sizeof(struct sev_user_data_snp_vlek_load);
-	default:				return sev_tio_cmd_buffer_len(cmd);
+	default:
+		/*
+		 * SEV-TIO commands start with the length of the command buffer,
+		 * other commands which are not listed above have no parameters.
+		 */
+		if (cmd >= SEV_CMD_TIO_STATUS && cmd <= SEV_CMD_TIO_MAX)
+			return data ? *(u32 *)data : 0;
+		return 0;
 	}
 
 	return 0;
@@ -863,8 +870,8 @@ int __sev_do_cmd_locked(int cmd, void *data, int *psp_ret)
 
 	sev = psp->sev_data;
 
-	buf_len = sev_cmd_buffer_len(cmd);
-	if (WARN_ON_ONCE(!data != !buf_len))
+	buf_len = sev_cmd_buffer_len(cmd, data);
+	if (WARN_ON_ONCE(!data != !buf_len || buf_len > PAGE_SIZE))
 		return -EINVAL;
 
 	/*
