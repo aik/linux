@@ -385,6 +385,12 @@ static int sev_write_init_ex_file_if_required(int cmd_id)
 	return sev_write_init_ex_file();
 }
 
+/*
+ * snp_reclaim_pages() needs __sev_do_cmd_locked(), and __sev_do_cmd_locked()
+ * needs snp_reclaim_pages(), so a forward declaration is needed.
+ */
+static int __sev_do_cmd_locked(int cmd, void *data, int *psp_ret);
+
 int snp_reclaim_pages(unsigned long paddr, unsigned int npages, bool locked)
 {
 	int ret, err, i;
@@ -850,7 +856,7 @@ static int snp_reclaim_cmd_buf(int cmd, void *cmd_buf)
 	return 0;
 }
 
-int __sev_do_cmd_locked(int cmd, void *data, int *psp_ret)
+static int __sev_do_cmd_locked(int cmd, void *data, int *psp_ret)
 {
 	struct cmd_buf_desc desc_list[CMD_BUF_DESC_MAX] = {0};
 	struct psp_device *psp = psp_master;
@@ -1029,6 +1035,17 @@ int sev_do_cmd(int cmd, void *data, int *psp_ret)
 	return rc;
 }
 EXPORT_SYMBOL_GPL(sev_do_cmd);
+
+/* Returns the PSP device, to be the parent of the SEV-TIO host TSM device */
+struct device *sev_get_device(void)
+{
+	struct psp_device *psp = psp_master;
+
+	if (!psp || !psp->sev_data)
+		return NULL;
+
+	return ((struct sev_device *)psp->sev_data)->dev;
+}
 
 static int __sev_init_locked(int *error)
 {
@@ -1646,27 +1663,6 @@ static int __sev_snp_init_locked(int *error, unsigned int max_snp_asid)
 
 	atomic_notifier_chain_register(&panic_notifier_list,
 				       &snp_panic_notifier);
-
-	if (data.tio_en) {
-		struct page *page;
-
-		/*
-		 * This executes with the sev_cmd_mutex held so down the stack
-		 * snp_reclaim_pages(locked=false) might be needed (which is extremely
-		 * unlikely) but will cause a deadlock.
-		 * Instead of exporting __snp_alloc_firmware_pages(), allocate a page
-		 * for this one call here.
-		 */
-		page = __snp_alloc_firmware_pages(GFP_KERNEL_ACCOUNT | __GFP_ZERO,
-						  0, true);
-		if (page) {
-			void *tio_status = page_address(page);
-
-			sev_tsm_init_locked(sev, tio_status);
-
-			__snp_free_firmware_pages(page, 0, true);
-		}
-	}
 
 	sev_es_tmr_size = SNP_TMR_SIZE;
 
@@ -3001,12 +2997,6 @@ static void __sev_firmware_shutdown(struct sev_device *sev, bool panic)
 
 static void sev_firmware_shutdown(struct sev_device *sev)
 {
-	/*
-	 * Calling without sev_cmd_mutex held as TSM will likely try disconnecting
-	 * IDE and this ends up calling sev_do_cmd() which locks sev_cmd_mutex.
-	 */
-	sev_tsm_uninit(sev);
-
 	/*
 	 * Remove the sysfs interface before taking the sev_cmd_mutex.
 	 * sysfs_remove_group() waits for in-flight _show()/_store() handlers

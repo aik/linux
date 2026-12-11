@@ -3231,6 +3231,9 @@ out:
 			snp_supported_policy_bits = sev_get_snp_policy_bits() &
 						    KVM_SNP_POLICY_MASK_VALID;
 			nr_ciphertext_hiding_asids = init_args.max_snp_asid;
+
+			/* SEV-TIO is optional, ignore the result */
+			sev_tio_host_init();
 		}
 
 		/*
@@ -3299,6 +3302,7 @@ void sev_hardware_unsetup(void)
 	misc_cg_set_capacity(MISC_CG_RES_SEV, 0);
 	misc_cg_set_capacity(MISC_CG_RES_SEV_ES, 0);
 
+	sev_tio_host_uninit();
 	sev_platform_shutdown();
 }
 

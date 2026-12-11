@@ -700,7 +700,7 @@ free_spdm_exit:
 	return ret;
 }
 
-int sev_tio_init_locked(void *tio_status_page)
+int sev_tio_init(void *tio_status_page)
 {
 	struct sev_tio_status *tio_status = tio_status_page;
 	struct sev_data_tio_status data_status = {
@@ -709,7 +709,7 @@ int sev_tio_init_locked(void *tio_status_page)
 	int ret, psp_ret;
 
 	data_status.status_paddr = __psp_pa(tio_status_page);
-	ret = __sev_do_cmd_locked(SEV_CMD_TIO_STATUS, &data_status, &psp_ret);
+	ret = sev_do_cmd(SEV_CMD_TIO_STATUS, &data_status, &psp_ret);
 	if (ret)
 		return ret;
 
@@ -720,16 +720,17 @@ int sev_tio_init_locked(void *tio_status_page)
 	if (!tio_status->tio_en && !tio_status->tio_init_done)
 		return -ENOENT;
 
+	/* TIO_INIT survives the module reload, it is done once per SNP_INIT */
 	if (tio_status->tio_init_done)
-		return -EBUSY;
+		return 0;
 
 	struct sev_data_tio_init ti = { .length = sizeof(ti) };
 
-	ret = __sev_do_cmd_locked(SEV_CMD_TIO_INIT, &ti, &psp_ret);
+	ret = sev_do_cmd(SEV_CMD_TIO_INIT, &ti, &psp_ret);
 	if (ret)
 		return ret;
 
-	ret = __sev_do_cmd_locked(SEV_CMD_TIO_STATUS, &data_status, &psp_ret);
+	ret = sev_do_cmd(SEV_CMD_TIO_STATUS, &data_status, &psp_ret);
 	if (ret)
 		return ret;
 

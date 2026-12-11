@@ -687,4 +687,13 @@ static inline void snp_enable_rmpopt(void) {}
 static inline void snp_shutdown(void) {}
 #endif
 
+#if IS_ENABLED(CONFIG_PCI_TSM) && IS_ENABLED(CONFIG_CRYPTO_DEV_SP_PSP)
+/* Exported by ccp, called by KVM when SEV-SNP is initialized and before the PSP is shut down */
+int sev_tio_host_init(void);
+void sev_tio_host_uninit(void);
+#else
+static inline int sev_tio_host_init(void) { return -ENODEV; }
+static inline void sev_tio_host_uninit(void) { }
+#endif
+
 #endif

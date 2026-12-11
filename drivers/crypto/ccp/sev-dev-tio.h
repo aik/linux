@@ -115,10 +115,10 @@ struct tio_host {
 	struct sev_tio_status status;
 };
 
-/* Set by sev_tsm_init_locked(), see dsm_probe() for when it is not set yet */
+/* Set by sev_tio_host_init(), see dsm_probe() for when it is not set yet */
 #define tsm_dev_to_tio_host(tsmdev)	((struct tio_host *)dev_get_drvdata(&(tsmdev)->dev))
 
-int sev_tio_init_locked(void *tio_status_page);
+int sev_tio_init(void *tio_status_page);
 int sev_tio_continue(struct tsm_dsm_tio *dev_data);
 
 int sev_tio_dev_create(struct tsm_dsm_tio *dev_data, u16 device_id, u16 root_port_id,
