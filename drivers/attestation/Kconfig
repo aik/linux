@@ -20,4 +20,5 @@ if ATTESTATION
 source "drivers/attestation/amd/Kconfig"
 source "drivers/attestation/arm/Kconfig"
 source "drivers/attestation/intel/Kconfig"
+source "drivers/attestation/amd/host/Kconfig"
 endif # ATTESTATION

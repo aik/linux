@@ -1036,7 +1036,7 @@ int sev_do_cmd(int cmd, void *data, int *psp_ret)
 }
 EXPORT_SYMBOL_GPL(sev_do_cmd);
 
-/* Returns the PSP device, to be the parent of the SEV-TIO host TSM device */
+/* Returns the PSP device, for the SEV-TIO host module to be the parent of the TSM device */
 struct device *sev_get_device(void)
 {
 	struct psp_device *psp = psp_master;
@@ -1046,6 +1046,7 @@ struct device *sev_get_device(void)
 
 	return ((struct sev_device *)psp->sev_data)->dev;
 }
+EXPORT_SYMBOL_GPL(sev_get_device);
 
 static int __sev_init_locked(int *error)
 {

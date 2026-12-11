@@ -9,10 +9,12 @@
 #include <linux/bitfield.h>
 #include <linux/module.h>
 
+#include <linux/psp.h>
+#include <linux/psp-sev.h>
+
 #include <asm/sev-common.h>
 #include <asm/sev.h>
 
-#include "sev-dev.h"
 #include "sev-dev-tio.h"
 
 MODULE_IMPORT_NS("PCI_IDE");
@@ -446,7 +448,7 @@ free_exit:
 }
 EXPORT_SYMBOL_GPL(sev_tio_host_init);
 
-/* Called by KVM before the PSP is shut down */
+/* Called by KVM before the PSP is shut down and when the module is unloaded */
 void sev_tio_host_uninit(void)
 {
 	struct device *dev = sev_get_device();
@@ -469,3 +471,22 @@ void sev_tio_host_uninit(void)
 	kfree(host);
 }
 EXPORT_SYMBOL_GPL(sev_tio_host_uninit);
+
+static int __init sev_tio_host_mod_init(void)
+{
+	/* SEV-SNP might have been initialized already, KVM will do if not */
+	sev_tio_host_init();
+
+	return 0;
+}
+
+static void __exit sev_tio_host_mod_exit(void)
+{
+	sev_tio_host_uninit();
+}
+
+module_init(sev_tio_host_mod_init);
+module_exit(sev_tio_host_mod_exit);
+
+MODULE_DESCRIPTION("AMD SEV-TIO host TSM driver");
+MODULE_LICENSE("GPL");

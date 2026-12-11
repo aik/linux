@@ -5,7 +5,7 @@
 #include <linux/pci-tsm.h>
 #include <linux/pci-ide.h>
 #include <linux/tsm.h>
-#include <uapi/linux/psp-sev.h>
+#include <linux/psp-sev.h>
 
 struct sla_addr_t {
 	union {

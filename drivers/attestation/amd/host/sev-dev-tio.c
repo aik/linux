@@ -11,7 +11,6 @@
 #include <asm/sev-common.h>
 #include <asm/sev.h>
 #include <asm/page.h>
-#include "sev-dev.h"
 #include "sev-dev-tio.h"
 
 #define to_tio_status(dev_data)	\

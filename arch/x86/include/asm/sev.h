@@ -687,8 +687,16 @@ static inline void snp_enable_rmpopt(void) {}
 static inline void snp_shutdown(void) {}
 #endif
 
-#if IS_ENABLED(CONFIG_PCI_TSM) && IS_ENABLED(CONFIG_CRYPTO_DEV_SP_PSP)
-/* Exported by ccp, called by KVM when SEV-SNP is initialized and before the PSP is shut down */
+struct device;
+
+/* Exported by ccp: the PSP device */
+struct device *sev_get_device(void);
+
+/*
+ * Exported by the SEV-TIO host module (sev-tio-host), called by KVM when SEV-SNP
+ * is initialized for a guest and before the PSP is shut down.
+ */
+#if IS_REACHABLE(CONFIG_AMD_SEV_TIO_HOST)
 int sev_tio_host_init(void);
 void sev_tio_host_uninit(void);
 #else

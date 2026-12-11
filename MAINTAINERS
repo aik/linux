@@ -28551,8 +28551,6 @@ F:	Documentation/ABI/testing/configfs-tsm-report
 F:	Documentation/driver-api/attestation.rst
 F:	Documentation/driver-api/pci/tsm.rst
 F:	drivers/attestation/
-F:	drivers/crypto/ccp/sev-dev-tio.*
-F:	drivers/crypto/ccp/sev-dev-tsm.c
 F:	drivers/pci/tsm.c
 F:	drivers/virt/coco/tsm-core.c
 F:	include/linux/*tsm*.h
