@@ -286,8 +286,8 @@ static int iopt_alloc_area_pages(struct io_pagetable *iopt,
 		case IOPT_ADDRESS_FILE:
 			start = elm->start_byte + elm->pages->start;
 			break;
-		case IOPT_ADDRESS_DMABUF:
-			start = elm->start_byte + elm->pages->dmabuf.start;
+		case IOPT_ADDRESS_MMIO:
+			start = elm->start_byte + elm->pages->mmio.start;
 			break;
 		}
 		rc = iopt_alloc_iova(iopt, dst_iova, start, length);
@@ -515,7 +515,7 @@ int iopt_map_file_pages(struct iommufd_ctx *ictx, struct io_pagetable *iopt,
 		if (!file)
 			return -EBADF;
 
-		pages = iopt_alloc_file_pages(file, start_byte, start, length,
+		pages = iopt_alloc_file_pages(ictx, file, start_byte, start, length,
 					      iommu_prot & IOMMU_WRITE);
 		fput(file);
 		if (IS_ERR(pages))
@@ -885,7 +885,7 @@ int iopt_get_phys(struct io_pagetable *iopt, unsigned long iova, u64 *paddr,
 
 	pages = area->pages;
 	mutex_lock(&pages->mutex);
-	if (iopt_dmabuf_revoked(pages)) {
+	if (iopt_mmio_revoked(pages)) {
 		rc = -EINVAL;
 		goto unlock_pages;
 	}
@@ -1089,14 +1089,14 @@ static void iopt_unfill_domain(struct io_pagetable *iopt,
 				WARN_ON(!area->storage_domain);
 			if (area->storage_domain == domain)
 				area->storage_domain = storage_domain;
-			if (iopt_is_dmabuf(pages)) {
-				if (!iopt_dmabuf_revoked(pages))
+			if (iopt_is_mmio(pages)) {
+				if (!iopt_mmio_revoked(pages))
 					iopt_area_unmap_domain(area, domain);
-				iopt_dmabuf_untrack_domain(pages, area, domain);
+				iopt_mmio_untrack_domain(pages, area, domain);
 			}
 			mutex_unlock(&pages->mutex);
 
-			if (!iopt_is_dmabuf(pages))
+			if (!iopt_is_mmio(pages))
 				iopt_area_unmap_domain(area, domain);
 		}
 		return;
@@ -1114,8 +1114,8 @@ static void iopt_unfill_domain(struct io_pagetable *iopt,
 		WARN_ON(area->storage_domain != domain);
 		area->storage_domain = NULL;
 		iopt_area_unfill_domain(area, pages, domain);
-		if (iopt_is_dmabuf(pages))
-			iopt_dmabuf_untrack_domain(pages, area, domain);
+		if (iopt_is_mmio(pages))
+			iopt_mmio_untrack_domain(pages, area, domain);
 		mutex_unlock(&pages->mutex);
 	}
 }
@@ -1146,15 +1146,15 @@ static int iopt_fill_domain(struct io_pagetable *iopt,
 			continue;
 
 		guard(mutex)(&pages->mutex);
-		if (iopt_is_dmabuf(pages)) {
-			rc = iopt_dmabuf_track_domain(pages, area, domain);
+		if (iopt_is_mmio(pages)) {
+			rc = iopt_mmio_track_domain(pages, area, domain);
 			if (rc)
 				goto out_unfill;
 		}
 		rc = iopt_area_fill_domain(area, domain);
 		if (rc) {
-			if (iopt_is_dmabuf(pages))
-				iopt_dmabuf_untrack_domain(pages, area, domain);
+			if (iopt_is_mmio(pages))
+				iopt_mmio_untrack_domain(pages, area, domain);
 			goto out_unfill;
 		}
 		if (!area->storage_domain) {
@@ -1183,8 +1183,8 @@ out_unfill:
 			area->storage_domain = NULL;
 		}
 		iopt_area_unfill_domain(area, pages, domain);
-		if (iopt_is_dmabuf(pages))
-			iopt_dmabuf_untrack_domain(pages, area, domain);
+		if (iopt_is_mmio(pages))
+			iopt_mmio_untrack_domain(pages, area, domain);
 		mutex_unlock(&pages->mutex);
 	}
 	return rc;
@@ -1396,7 +1396,7 @@ static int iopt_area_split(struct iopt_area *area, unsigned long iova)
 		return -EBUSY;
 
 	/* Maintaining the domains_itree below is a bit complicated */
-	if (iopt_is_dmabuf(pages))
+	if (iopt_is_mmio(pages))
 		return -EOPNOTSUPP;
 
 	if (new_start & (alignment - 1) ||

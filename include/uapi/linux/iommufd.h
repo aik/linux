@@ -253,7 +253,7 @@ struct iommu_ioas_noiommu_get_pa {
  * @size: sizeof(struct iommu_ioas_map_file)
  * @flags: same as for iommu_ioas_map
  * @ioas_id: same as for iommu_ioas_map
- * @fd: the memfd or supported dma-buf file to map
+ * @fd: the memfd, guest_memfd or supported dma-buf file to map
  * @start: byte offset from start of the file to map from
  * @length: same as for iommu_ioas_map
  * @iova: same as for iommu_ioas_map
@@ -262,8 +262,13 @@ struct iommu_ioas_noiommu_get_pa {
  * supported dma-buf files may also be accepted. This is not a generic
  * dma-buf import path; currently supported dma-bufs include single-range
  * VFIO PCI dma-bufs exported through VFIO_DEVICE_FEATURE_DMA_BUF, and
- * other dma-bufs may be rejected. All other arguments and semantics match
- * those of IOMMU_IOAS_MAP.
+ * other dma-bufs may be rejected.
+ *
+ * A VFIO PCI guest_memfd maps a page-aligned interval within one BAR, using
+ * the VFIO region offset in @start and the device's IOMMUFD context. Closing
+ * the last file reference or revoking the interval removes DMA access,
+ * including copies. Unmap the old IOVA before mapping the interval again.
+ * All other arguments and semantics match those of IOMMU_IOAS_MAP.
  */
 struct iommu_ioas_map_file {
 	__u32 size;

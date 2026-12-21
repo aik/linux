@@ -48,6 +48,7 @@
 #include <linux/dma-buf.h>
 #include <linux/dma-resv.h>
 #include <linux/file.h>
+#include <linux/guest_memfd.h>
 #include <linux/highmem.h>
 #include <linux/iommu.h>
 #include <linux/iommufd.h>
@@ -70,7 +71,16 @@
 #endif
 #define BATCH_BACKUP_SIZE 32
 
-#define iommufd_is_gmemfd(ps) ((ps)->type == IOPT_ADDRESS_FILE) && kvm_is_gmemfd((ps)->file)
+static inline bool iommufd_has_gmemfd(void)
+{
+	return IS_ENABLED(CONFIG_KVM_GUEST_MEMFD) && IS_REACHABLE(CONFIG_KVM);
+}
+
+static bool iommufd_is_gmemfd(struct iopt_pages *pages)
+{
+	return iommufd_has_gmemfd() && pages->type == IOPT_ADDRESS_FILE &&
+	       kvm_is_gmemfd(pages->file);
+}
 
 /*
  * More memory makes pin_user_pages() and the batching more efficient, but as
@@ -891,18 +901,13 @@ static long pin_guest_memfd_pages(struct pfn_reader_user *user, loff_t start, un
 	long rc = 0;
 
 	for (unsigned long i = 0; (uptr - start) < (npages << PAGE_SHIFT); ++i) {
-		unsigned long gfn = 0, pfn = 0;
+		unsigned long pfn = 0;
 		int max_order = 0;
 		struct folio *folio;
 
 		folio = kvm_gmemfd_get_pfn(user->file, uptr >> PAGE_SHIFT, &pfn, &max_order);
 		if (IS_ERR(folio))
 			rc = PTR_ERR(folio);
-
-		if (rc == -EINVAL && i == 0) {
-			pr_err_once("Must be vfio mmio at gfn=%lx pfn=%lx, skipping\n", gfn, pfn);
-			return rc;
-		}
 
 		if (rc) {
 			pr_err("%s: %ld %ld %lx -> %lx\n", __func__,
@@ -1144,29 +1149,12 @@ static int pfn_reader_user_update_pinned(struct pfn_reader_user *user,
 	return iopt_pages_update_pinned(pages, npages, inc, user);
 }
 
-struct pfn_reader_dmabuf {
-	struct phys_vec phys;
-	unsigned long start_offset;
-};
-
-static int pfn_reader_dmabuf_init(struct pfn_reader_dmabuf *dmabuf,
-				  struct iopt_pages *pages)
+static int pfn_reader_fill_mmio(struct iopt_pages_mmio *mmio,
+				struct pfn_batch *batch,
+				unsigned long start_index,
+				unsigned long last_index)
 {
-	/* Callers must not get here if the dmabuf was already revoked */
-	if (WARN_ON(iopt_dmabuf_revoked(pages)))
-		return -EINVAL;
-
-	dmabuf->phys = pages->dmabuf.phys;
-	dmabuf->start_offset = pages->dmabuf.start;
-	return 0;
-}
-
-static int pfn_reader_fill_dmabuf(struct pfn_reader_dmabuf *dmabuf,
-				  struct pfn_batch *batch,
-				  unsigned long start_index,
-				  unsigned long last_index)
-{
-	unsigned long start = dmabuf->start_offset + start_index * PAGE_SIZE;
+	unsigned long start = mmio->start + start_index * PAGE_SIZE;
 
 	/*
 	 * start/last_index and start are all PAGE_SIZE aligned, the batch is
@@ -1174,7 +1162,7 @@ static int pfn_reader_fill_dmabuf(struct pfn_reader_dmabuf *dmabuf,
 	 * If the dmabuf has been sliced on a sub page offset then the common
 	 * batch to domain code will adjust it before mapping to the domain.
 	 */
-	batch_add_pfn_num(batch, PHYS_PFN(dmabuf->phys.paddr + start),
+	batch_add_pfn_num(batch, PHYS_PFN(mmio->phys.paddr + start),
 			  last_index - start_index + 1, BATCH_MMIO);
 	return 0;
 }
@@ -1197,14 +1185,13 @@ struct pfn_reader {
 	unsigned long batch_end_index;
 	unsigned long last_index;
 
-	union {
-		struct pfn_reader_user user;
-		struct pfn_reader_dmabuf dmabuf;
-	};
+	struct pfn_reader_user user;
 };
 
 static int pfn_reader_update_pinned(struct pfn_reader *pfns)
 {
+	if (iopt_is_mmio(pfns->pages))
+		return 0;
 	return pfn_reader_user_update_pinned(&pfns->user, pfns->pages);
 }
 
@@ -1246,13 +1233,13 @@ static int pfn_reader_fill_span(struct pfn_reader *pfns)
 		return -EINVAL;
 
 	/*
-	 * Always read a dmabuf from its phys, even where a domain already
+	 * Always read MMIO from its phys, even where a domain already
 	 * maps it: a domain can only report CPU memory PFNs, losing
 	 * BATCH_MMIO. last_hole aliases last_used, so this covers any span.
 	 */
-	if (iopt_is_dmabuf(pfns->pages))
-		return pfn_reader_fill_dmabuf(&pfns->dmabuf, &pfns->batch,
-					      start_index, span->last_hole);
+	if (iopt_is_mmio(pfns->pages))
+		return pfn_reader_fill_mmio(&pfns->pages->mmio, &pfns->batch,
+					    start_index, span->last_hole);
 
 	if (span->is_used == 1) {
 		batch_from_xarray(&pfns->batch, &pfns->pages->pinned_pfns,
@@ -1348,9 +1335,7 @@ static int pfn_reader_init(struct pfn_reader *pfns, struct iopt_pages *pages,
 	pfns->batch_start_index = start_index;
 	pfns->batch_end_index = start_index;
 	pfns->last_index = last_index;
-	if (iopt_is_dmabuf(pages))
-		pfn_reader_dmabuf_init(&pfns->dmabuf, pages);
-	else
+	if (!iopt_is_mmio(pages))
 		pfn_reader_user_init(&pfns->user, pages);
 	rc = batch_init(&pfns->batch, last_index - start_index + 1);
 	if (rc)
@@ -1374,7 +1359,7 @@ static void pfn_reader_release_pins(struct pfn_reader *pfns)
 	struct iopt_pages *pages = pfns->pages;
 	struct pfn_reader_user *user;
 
-	if (iopt_is_dmabuf(pages))
+	if (iopt_is_mmio(pages))
 		return;
 
 	user = &pfns->user;
@@ -1407,7 +1392,7 @@ static void pfn_reader_destroy(struct pfn_reader *pfns)
 	struct iopt_pages *pages = pfns->pages;
 
 	pfn_reader_release_pins(pfns);
-	if (!iopt_is_dmabuf(pfns->pages))
+	if (!iopt_is_mmio(pfns->pages))
 		pfn_reader_user_destroy(&pfns->user, pfns->pages);
 	batch_destroy(&pfns->batch, NULL);
 	WARN_ON(pages->last_npinned != pages->npinned);
@@ -1487,13 +1472,73 @@ struct iopt_pages *iopt_alloc_user_pages(void __user *uptr,
 	return pages;
 }
 
-struct iopt_pages *iopt_alloc_file_pages(struct file *file,
+static struct iopt_pages *iopt_alloc_mmio_pages(unsigned long start_byte,
+						unsigned long length, bool writable)
+{
+	static struct lock_class_key pages_mmio_mutex_key;
+	struct iopt_pages *pages;
+
+	if (length / PAGE_SIZE >= MAX_NPFNS)
+		return ERR_PTR(-EINVAL);
+
+	pages = iopt_alloc_pages(start_byte, length, writable);
+	if (IS_ERR(pages))
+		return pages;
+
+	/*
+	 * Revocation takes pages->mutex under the dma-buf reservation or
+	 * guest_memfd invalidate lock. MMIO never takes mmap_lock for GUP.
+	 */
+	lockdep_set_class(&pages->mutex, &pages_mmio_mutex_key);
+	pages->account_mode = IOPT_PAGES_ACCOUNT_NONE;
+	pages->type = IOPT_ADDRESS_MMIO;
+	INIT_LIST_HEAD(&pages->mmio.tracker);
+	return pages;
+}
+
+static void iopt_revoke_mmio(void *data)
+{
+	struct iopt_pages *pages = data;
+	struct iopt_pages_mmio_track *track;
+
+	guard(mutex)(&pages->mutex);
+	if (iopt_mmio_revoked(pages))
+		return;
+
+	list_for_each_entry(track, &pages->mmio.tracker, elm) {
+		struct iopt_area *area = track->area;
+
+		iopt_area_unmap_domain_range(area, track->domain,
+					     iopt_area_index(area),
+					     iopt_area_last_index(area));
+	}
+	pages->mmio.phys.len = 0;
+}
+
+struct iopt_pages *iopt_alloc_file_pages(struct iommufd_ctx *ictx, struct file *file,
 					 unsigned long start_byte,
 					 unsigned long start,
 					 unsigned long length, bool writable)
-
 {
 	struct iopt_pages *pages;
+
+	if (iommufd_has_gmemfd() && kvm_gmemfd_is_device(file)) {
+		struct kvm_gmem_dma *dma;
+
+		pages = iopt_alloc_mmio_pages(start_byte, length, writable);
+		if (IS_ERR(pages))
+			return pages;
+
+		/* The provider already includes the VFIO file offset in phys. */
+		dma = kvm_gmemfd_map_mmio(file, ictx, start, length, &pages->mmio.phys,
+					  iopt_revoke_mmio, pages);
+		if (IS_ERR(dma)) {
+			iopt_put_pages(pages);
+			return ERR_CAST(dma);
+		}
+		pages->mmio.gmem = dma;
+		return pages;
+	}
 
 	pages = iopt_alloc_pages(start_byte, length, writable);
 	if (IS_ERR(pages))
@@ -1506,21 +1551,7 @@ struct iopt_pages *iopt_alloc_file_pages(struct file *file,
 
 static void iopt_revoke_notify(struct dma_buf_attachment *attach)
 {
-	struct iopt_pages *pages = attach->importer_priv;
-	struct iopt_pages_dmabuf_track *track;
-
-	guard(mutex)(&pages->mutex);
-	if (iopt_dmabuf_revoked(pages))
-		return;
-
-	list_for_each_entry(track, &pages->dmabuf.tracker, elm) {
-		struct iopt_area *area = track->area;
-
-		iopt_area_unmap_domain_range(area, track->domain,
-					     iopt_area_index(area),
-					     iopt_area_last_index(area));
-	}
-	pages->dmabuf.phys.len = 0;
+	iopt_revoke_mmio(attach->importer_priv);
 }
 
 static const struct dma_buf_attach_ops iopt_dmabuf_attach_revoke_ops = {
@@ -1579,14 +1610,14 @@ static int iopt_map_dmabuf(struct iommufd_ctx *ictx, struct iopt_pages *pages,
 	if (rc)
 		goto err_detach;
 
-	rc = sym_vfio_pci_dma_buf_iommufd_map(attach, &pages->dmabuf.phys);
+	rc = sym_vfio_pci_dma_buf_iommufd_map(attach, &pages->mmio.phys);
 	if (rc)
 		goto err_unpin;
 
 	dma_resv_unlock(dmabuf->resv);
 
 	/* On success iopt_release_pages() will detach and put the dmabuf. */
-	pages->dmabuf.attach = attach;
+	pages->mmio.attach = attach;
 	return 0;
 
 err_unpin:
@@ -1603,34 +1634,20 @@ struct iopt_pages *iopt_alloc_dmabuf_pages(struct iommufd_ctx *ictx,
 					   unsigned long start,
 					   unsigned long length, bool writable)
 {
-	static struct lock_class_key pages_dmabuf_mutex_key;
 	struct iopt_pages *pages;
 	int rc;
 
 	if (!IS_ENABLED(CONFIG_DMA_SHARED_BUFFER))
 		return ERR_PTR(-EOPNOTSUPP);
 
-	if (dmabuf->size <= (start + length - 1) ||
-	    length / PAGE_SIZE >= MAX_NPFNS)
+	if (dmabuf->size <= (start + length - 1))
 		return ERR_PTR(-EINVAL);
 
-	pages = iopt_alloc_pages(start_byte, length, writable);
+	pages = iopt_alloc_mmio_pages(start_byte, length, writable);
 	if (IS_ERR(pages))
 		return pages;
 
-	/*
-	 * The mmap_lock can be held when obtaining the dmabuf reservation lock
-	 * which creates a locking cycle with the pages mutex which is held
-	 * while obtaining the mmap_lock. This locking path is not present for
-	 * IOPT_ADDRESS_DMABUF so split the lock class.
-	 */
-	lockdep_set_class(&pages->mutex, &pages_dmabuf_mutex_key);
-
-	/* dmabuf does not use pinned page accounting. */
-	pages->account_mode = IOPT_PAGES_ACCOUNT_NONE;
-	pages->type = IOPT_ADDRESS_DMABUF;
-	pages->dmabuf.start = start - start_byte;
-	INIT_LIST_HEAD(&pages->dmabuf.tracker);
+	pages->mmio.start = start - start_byte;
 
 	rc = iopt_map_dmabuf(ictx, pages, dmabuf);
 	if (rc) {
@@ -1641,16 +1658,16 @@ struct iopt_pages *iopt_alloc_dmabuf_pages(struct iommufd_ctx *ictx,
 	return pages;
 }
 
-int iopt_dmabuf_track_domain(struct iopt_pages *pages, struct iopt_area *area,
-			     struct iommu_domain *domain)
+int iopt_mmio_track_domain(struct iopt_pages *pages, struct iopt_area *area,
+			   struct iommu_domain *domain)
 {
-	struct iopt_pages_dmabuf_track *track;
+	struct iopt_pages_mmio_track *track;
 
 	lockdep_assert_held(&pages->mutex);
-	if (WARN_ON(!iopt_is_dmabuf(pages)))
+	if (WARN_ON(!iopt_is_mmio(pages)))
 		return -EINVAL;
 
-	list_for_each_entry(track, &pages->dmabuf.tracker, elm)
+	list_for_each_entry(track, &pages->mmio.tracker, elm)
 		if (WARN_ON(track->domain == domain && track->area == area))
 			return -EINVAL;
 
@@ -1659,21 +1676,21 @@ int iopt_dmabuf_track_domain(struct iopt_pages *pages, struct iopt_area *area,
 		return -ENOMEM;
 	track->domain = domain;
 	track->area = area;
-	list_add_tail(&track->elm, &pages->dmabuf.tracker);
+	list_add_tail(&track->elm, &pages->mmio.tracker);
 
 	return 0;
 }
 
-void iopt_dmabuf_untrack_domain(struct iopt_pages *pages,
-				struct iopt_area *area,
-				struct iommu_domain *domain)
+void iopt_mmio_untrack_domain(struct iopt_pages *pages,
+			      struct iopt_area *area,
+			      struct iommu_domain *domain)
 {
-	struct iopt_pages_dmabuf_track *track;
+	struct iopt_pages_mmio_track *track;
 
 	lockdep_assert_held(&pages->mutex);
-	WARN_ON(!iopt_is_dmabuf(pages));
+	WARN_ON(!iopt_is_mmio(pages));
 
-	list_for_each_entry(track, &pages->dmabuf.tracker, elm) {
+	list_for_each_entry(track, &pages->mmio.tracker, elm) {
 		if (track->domain == domain && track->area == area) {
 			list_del(&track->elm);
 			kfree(track);
@@ -1683,42 +1700,40 @@ void iopt_dmabuf_untrack_domain(struct iopt_pages *pages,
 	WARN_ON(true);
 }
 
-int iopt_dmabuf_track_all_domains(struct iopt_area *area,
-				  struct iopt_pages *pages)
+static void iopt_mmio_untrack_all_domains(struct iopt_area *area,
+					  struct iopt_pages *pages)
 {
-	struct iopt_pages_dmabuf_track *track;
-	struct iommu_domain *domain;
-	unsigned long index;
-	int rc;
+	struct iopt_pages_mmio_track *track, *tmp;
 
-	list_for_each_entry(track, &pages->dmabuf.tracker, elm)
-		if (WARN_ON(track->area == area))
-			return -EINVAL;
-
-	xa_for_each(&area->iopt->domains, index, domain) {
-		rc = iopt_dmabuf_track_domain(pages, area, domain);
-		if (rc)
-			goto err_untrack;
-	}
-	return 0;
-err_untrack:
-	iopt_dmabuf_untrack_all_domains(area, pages);
-	return rc;
-}
-
-void iopt_dmabuf_untrack_all_domains(struct iopt_area *area,
-				     struct iopt_pages *pages)
-{
-	struct iopt_pages_dmabuf_track *track;
-	struct iopt_pages_dmabuf_track *tmp;
-
-	list_for_each_entry_safe(track, tmp, &pages->dmabuf.tracker,
-				 elm) {
+	list_for_each_entry_safe(track, tmp, &pages->mmio.tracker, elm) {
 		if (track->area == area) {
 			list_del(&track->elm);
 			kfree(track);
 		}
 	}
+}
+
+static int iopt_mmio_track_all_domains(struct iopt_area *area,
+				       struct iopt_pages *pages)
+{
+	struct iopt_pages_mmio_track *track;
+	struct iommu_domain *domain;
+	unsigned long index;
+	int rc;
+
+	list_for_each_entry(track, &pages->mmio.tracker, elm)
+		if (WARN_ON(track->area == area))
+			return -EINVAL;
+
+	xa_for_each(&area->iopt->domains, index, domain) {
+		rc = iopt_mmio_track_domain(pages, area, domain);
+		if (rc)
+			goto err_untrack;
+	}
+	return 0;
+err_untrack:
+	iopt_mmio_untrack_all_domains(area, pages);
+	return rc;
 }
 
 void iopt_release_pages(struct kref *kref)
@@ -1729,15 +1744,19 @@ void iopt_release_pages(struct kref *kref)
 	WARN_ON(!RB_EMPTY_ROOT(&pages->domains_itree.rb_root));
 	WARN_ON(pages->npinned);
 	WARN_ON(!xa_empty(&pages->pinned_pfns));
-	if (iopt_is_dmabuf(pages) && pages->dmabuf.attach) {
-		struct dma_buf *dmabuf = pages->dmabuf.attach->dmabuf;
+	if (iommufd_has_gmemfd() && iopt_is_mmio(pages) && pages->mmio.gmem) {
+		kvm_gmemfd_unmap_mmio(pages->mmio.gmem);
+		WARN_ON(!list_empty(&pages->mmio.tracker));
+	} else if (IS_ENABLED(CONFIG_DMA_SHARED_BUFFER) &&
+		   iopt_is_mmio(pages) && pages->mmio.attach) {
+		struct dma_buf *dmabuf = pages->mmio.attach->dmabuf;
 
 		dma_resv_lock(dmabuf->resv, NULL);
-		dma_buf_unpin(pages->dmabuf.attach);
+		dma_buf_unpin(pages->mmio.attach);
 		dma_resv_unlock(dmabuf->resv);
-		dma_buf_detach(dmabuf, pages->dmabuf.attach);
+		dma_buf_detach(dmabuf, pages->mmio.attach);
 		dma_buf_put(dmabuf);
-		WARN_ON(!list_empty(&pages->dmabuf.tracker));
+		WARN_ON(!list_empty(&pages->mmio.tracker));
 	} else if (pages->type == IOPT_ADDRESS_FILE) {
 		fput(pages->file);
 	}
@@ -1822,8 +1841,8 @@ static void __iopt_area_unfill_domain(struct iopt_area *area,
 
 	lockdep_assert_held(&pages->mutex);
 
-	if (iopt_is_dmabuf(pages)) {
-		if (WARN_ON(iopt_dmabuf_revoked(pages)))
+	if (iopt_is_mmio(pages)) {
+		if (WARN_ON(iopt_mmio_revoked(pages)))
 			return;
 		iopt_area_unmap_domain_range(area, domain, start_index,
 					     last_index);
@@ -1905,7 +1924,7 @@ void iopt_area_unmap_domain(struct iopt_area *area, struct iommu_domain *domain)
 void iopt_area_unfill_domain(struct iopt_area *area, struct iopt_pages *pages,
 			     struct iommu_domain *domain)
 {
-	if (iopt_dmabuf_revoked(pages))
+	if (iopt_mmio_revoked(pages))
 		return;
 
 	__iopt_area_unfill_domain(area, pages, domain,
@@ -1928,7 +1947,7 @@ int iopt_area_fill_domain(struct iopt_area *area, struct iommu_domain *domain)
 
 	lockdep_assert_held(&area->pages->mutex);
 
-	if (iopt_dmabuf_revoked(area->pages))
+	if (iopt_mmio_revoked(area->pages))
 		return 0;
 
 	rc = pfn_reader_first(&pfns, area->pages, iopt_area_index(area),
@@ -1990,13 +2009,13 @@ int iopt_area_fill_domains(struct iopt_area *area, struct iopt_pages *pages)
 		return 0;
 
 	mutex_lock(&pages->mutex);
-	if (iopt_is_dmabuf(pages)) {
-		rc = iopt_dmabuf_track_all_domains(area, pages);
+	if (iopt_is_mmio(pages)) {
+		rc = iopt_mmio_track_all_domains(area, pages);
 		if (rc)
 			goto out_unlock;
 	}
 
-	if (!iopt_dmabuf_revoked(pages)) {
+	if (!iopt_mmio_revoked(pages)) {
 		rc = pfn_reader_first(&pfns, pages, iopt_area_index(area),
 				      iopt_area_last_index(area));
 		if (rc)
@@ -2056,8 +2075,8 @@ out_unmap:
 	}
 	pfn_reader_destroy(&pfns);
 out_untrack:
-	if (iopt_is_dmabuf(pages))
-		iopt_dmabuf_untrack_all_domains(area, pages);
+	if (iopt_is_mmio(pages))
+		iopt_mmio_untrack_all_domains(area, pages);
 out_unlock:
 	mutex_unlock(&pages->mutex);
 	return rc;
@@ -2087,7 +2106,7 @@ void iopt_area_unfill_domains(struct iopt_area *area, struct iopt_pages *pages)
 		if (domain == area->storage_domain)
 			continue;
 
-		if (!iopt_dmabuf_revoked(pages))
+		if (!iopt_mmio_revoked(pages))
 			iopt_area_unmap_domain_range(
 				area, domain, iopt_area_index(area),
 				iopt_area_last_index(area));
@@ -2097,8 +2116,8 @@ void iopt_area_unfill_domains(struct iopt_area *area, struct iopt_pages *pages)
 		WARN_ON(RB_EMPTY_NODE(&area->pages_node.rb));
 	interval_tree_remove(&area->pages_node, &pages->domains_itree);
 	iopt_area_unfill_domain(area, pages, area->storage_domain);
-	if (iopt_is_dmabuf(pages))
-		iopt_dmabuf_untrack_all_domains(area, pages);
+	if (iopt_is_mmio(pages))
+		iopt_mmio_untrack_all_domains(area, pages);
 	area->storage_domain = NULL;
 out_unlock:
 	mutex_unlock(&pages->mutex);
@@ -2435,7 +2454,7 @@ int iopt_pages_rw_access(struct iopt_pages *pages, unsigned long start_byte,
 	if ((flags & IOMMUFD_ACCESS_RW_WRITE) && !pages->writable)
 		return -EPERM;
 
-	if (iopt_is_dmabuf(pages))
+	if (iopt_is_mmio(pages))
 		return -EINVAL;
 
 	if (pages->type != IOPT_ADDRESS_USER)
@@ -2524,7 +2543,7 @@ int iopt_area_add_access(struct iopt_area *area, unsigned long start_index,
 	if ((flags & IOMMUFD_ACCESS_RW_WRITE) && !pages->writable)
 		return -EPERM;
 
-	if (iopt_is_dmabuf(pages))
+	if (iopt_is_mmio(pages))
 		return -EINVAL;
 
 	mutex_lock(&pages->mutex);

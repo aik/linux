@@ -179,6 +179,8 @@ static void *vfio_gmem_attach(struct inode *inode, struct file *file,
 		goto fail_pm;
 	}
 	gdev->binding.vdev_id = ivdev->virt_id;
+	/* Attachment pins the IOMMUFD context and freezes BAR decode. */
+	gdev->dma_owner = df->iommufd;
 	ctx->ivdev = ivdev;
 	return ctx;
 fail_pm:

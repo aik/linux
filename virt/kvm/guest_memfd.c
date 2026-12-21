@@ -29,6 +29,20 @@ struct gmem_file {
 	struct kvm *kvm;
 	struct xarray bindings;
 	struct list_head entry;
+
+	/* Only the DMA registry may outlive the file, not the VM or provider. */
+	refcount_t refs;
+	struct mutex dma_lock;
+	struct list_head dma_mappings;
+};
+
+struct kvm_gmem_dma {
+	struct gmem_file *f;
+	struct list_head entry;
+	pgoff_t start;
+	pgoff_t end;
+	void (*revoke)(void *data);
+	void *data;
 };
 
 struct gmem_inode {
@@ -318,7 +332,6 @@ static void gmem_put_handle(struct guest_memfd_handle *handle)
 		folio_put(handle->folio);
 }
 
-#if defined(CONFIG_HAVE_KVM_ARCH_GMEM_CONVERT) || defined(CONFIG_HAVE_KVM_ARCH_GMEM_RECLAIM)
 static int gmem_provider_lookup_pfn_range(struct gmem_inode *gi, pgoff_t index,
 		kvm_pfn_t *pfn, size_t *nr_pages, u64 *pfn_attrs)
 {
@@ -339,7 +352,6 @@ static int gmem_provider_lookup_pfn_range(struct gmem_inode *gi, pgoff_t index,
 	*pfn = raw_pfn;
 	return 0;
 }
-#endif
 
 static void gmem_provider_invalidate_folio(struct gmem_inode *gi,
 					   struct folio *folio)
@@ -718,14 +730,33 @@ static int gmem_pfn_release_range(struct inode *inode, void *provider,
 	return 0;
 }
 
+/* An IOAS mapping is revoked as a unit, including copies in other domains. */
+static void gmem_revoke_dma(struct gmem_file *f, pgoff_t start, pgoff_t end)
+{
+	struct kvm_gmem_dma *dma, *next;
+
+	guard(mutex)(&f->dma_lock);
+	list_for_each_entry_safe(dma, next, &f->dma_mappings, entry) {
+		if (dma->start >= end || dma->end <= start)
+			continue;
+		dma->revoke(dma->data);
+		list_del_init(&dma->entry);
+	}
+}
+
 /* Called with the invalidate lock and the provider lock held, in that order. */
 static int kvm_gmem_revoke_locked(struct inode *inode, pgoff_t start, pgoff_t end,
 				  const unsigned long *pfn, u64 pfn_attrs, bool release_backing)
 {
 	struct gmem_inode *gi = GMEM_I(inode);
+	struct gmem_file *f;
 	int ret;
 
 	lockdep_assert_held_write(&inode->i_mapping->invalidate_lock);
+	if (gi->device.dma_owner) {
+		kvm_gmem_for_each_file(f, inode)
+			gmem_revoke_dma(f, start, end);
+	}
 	kvm_gmem_invalidate_start(inode, start, end, kvm_gmem_get_all_gfns_filter(inode));
 	ret = gi->provider_ops->release_range(inode, gi->provider, start, end,
 					      pfn, pfn_attrs, release_backing);
@@ -944,6 +975,14 @@ static void gmem_provider_release_views(struct inode *inode)
 		gi->provider_ops->update_private_ranges(gi->provider, false);
 }
 
+static void gmem_file_put(struct gmem_file *f)
+{
+	if (refcount_dec_and_test(&f->refs)) {
+		mutex_destroy(&f->dma_lock);
+		kfree(f);
+	}
+}
+
 static int kvm_gmem_release(struct inode *inode, struct file *file)
 {
 	struct gmem_file *f = file->private_data;
@@ -1021,8 +1060,10 @@ static int kvm_gmem_release(struct inode *inode, struct file *file)
 	 */
 	__kvm_gmem_invalidate_start(f, 0, -1ul, filter);
 	__kvm_gmem_invalidate_end(f, 0, -1ul);
-	if (gi->device.file == file)
+	if (gi->device.file == file) {
+		gmem_revoke_dma(f, 0, ULONG_MAX);
 		WRITE_ONCE(gi->device.file, NULL);
+	}
 	gmem_provider_release_views(inode);
 	gmem_provider_unlock_updates(gi);
 
@@ -1033,7 +1074,7 @@ static int kvm_gmem_release(struct inode *inode, struct file *file)
 	mutex_unlock(&kvm->slots_lock);
 
 	xa_destroy(&f->bindings);
-	kfree(f);
+	gmem_file_put(f);
 
 	kvm_put_kvm(kvm);
 
@@ -1735,6 +1776,9 @@ static int __kvm_gmem_create(struct kvm *kvm, loff_t size, u64 flags, int resour
 
 	kvm_get_kvm(kvm);
 	f->kvm = kvm;
+	refcount_set(&f->refs, 1);
+	mutex_init(&f->dma_lock);
+	INIT_LIST_HEAD(&f->dma_mappings);
 	xa_init(&f->bindings);
 	list_add(&f->entry, &GMEM_I(inode)->gmem_file_list);
 
@@ -2358,6 +2402,83 @@ bool kvm_is_gmemfd(struct file *file)
 	return true;
 }
 EXPORT_SYMBOL_FOR_MODULES(kvm_is_gmemfd, "iommufd");
+
+bool kvm_gmemfd_is_device(struct file *file)
+{
+	return kvm_is_gmemfd(file) && gmem_provider_is_device(GMEM_I(file_inode(file)));
+}
+EXPORT_SYMBOL_FOR_MODULES(kvm_gmemfd_is_device, "iommufd");
+
+/*
+ * Resolve one contiguous BAR interval and register its revocation before
+ * dropping invalidate_lock. Holding a file reference from the IOAS would
+ * create a cycle through VFIO's reference to the IOMMUFD context.
+ *
+ * The caller must be ready for revoke(data) as soon as the lock is dropped.
+ * kvm_gmemfd_unmap_mmio() waits for an in-flight callback before returning.
+ */
+struct kvm_gmem_dma *kvm_gmemfd_map_mmio(struct file *file, struct iommufd_ctx *ictx,
+					unsigned long start, size_t length, struct phys_vec *phys,
+					void (*revoke)(void *), void *data)
+{
+	struct gmem_file *f = file->private_data;
+	pgoff_t index = start >> PAGE_SHIFT;
+	struct kvm_gmem_dma *dma;
+	struct gmem_inode *gi;
+	size_t nr_pages;
+	kvm_pfn_t pfn;
+	u64 attrs;
+	int ret;
+
+	if (!kvm_gmemfd_is_device(file))
+		return ERR_PTR(-EOPNOTSUPP);
+	gi = GMEM_I(file_inode(file));
+	if (!gi->device.dma_owner || gi->device.dma_owner != ictx)
+		return ERR_PTR(-EACCES);
+	if (!length || !PAGE_ALIGNED(start | length) ||
+	    start >= gi->device.size || length > gi->device.size - start)
+		return ERR_PTR(-EINVAL);
+
+	filemap_invalidate_lock_shared(file->f_mapping);
+	ret = gmem_provider_lookup_pfn_range(gi, index, &pfn, &nr_pages, &attrs);
+	if (ret)
+		goto out;
+	if (attrs != GUEST_MEMFD_PFN_MMIO || (length >> PAGE_SHIFT) > nr_pages) {
+		ret = -EINVAL;
+		goto out;
+	}
+
+	dma = kzalloc_obj(*dma, GFP_KERNEL_ACCOUNT);
+	if (!dma) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	phys->paddr = PFN_PHYS(pfn);
+	phys->len = length;
+	dma->start = index;
+	dma->end = index + (length >> PAGE_SHIFT);
+	dma->revoke = revoke;
+	dma->data = data;
+	dma->f = f;
+	refcount_inc(&f->refs);
+	scoped_guard(mutex, &f->dma_lock)
+		list_add(&dma->entry, &f->dma_mappings);
+out:
+	filemap_invalidate_unlock_shared(file->f_mapping);
+	return ret ? ERR_PTR(ret) : dma;
+}
+EXPORT_SYMBOL_FOR_MODULES(kvm_gmemfd_map_mmio, "iommufd");
+
+void kvm_gmemfd_unmap_mmio(struct kvm_gmem_dma *dma)
+{
+	struct gmem_file *f = dma->f;
+
+	scoped_guard(mutex, &f->dma_lock)
+		list_del(&dma->entry);
+	gmem_file_put(f);
+	kfree(dma);
+}
+EXPORT_SYMBOL_FOR_MODULES(kvm_gmemfd_unmap_mmio, "iommufd");
 
 struct folio *kvm_gmemfd_get_pfn(struct file *file, unsigned long index,
 				 unsigned long *pfn, int *max_order)

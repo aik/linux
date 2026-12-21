@@ -11,6 +11,8 @@
 struct file;
 struct folio;
 struct inode;
+struct iommufd_ctx;
+struct kvm_gmem_dma;
 struct mempolicy;
 struct kvm;
 
@@ -27,6 +29,9 @@ struct guest_memfd_device_binding {
  * @flags: GUEST_MEMFD_FLAG_* creation flags
  * @binding: Mapping owner and device ID set by attach(), with the underlying
  *           resources pinned until release()
+ * @dma_owner: Optional IOMMUFD context allowed to map the device PFNs.
+ *             Set only if the context and BAR addresses remain stable until
+ *             release() and the provider revokes mappings before reuse.
  * @file: Weak reference, published and cleared under the provider lock.
  *        Take a reference with get_file_active() before dropping that lock.
  * @revoke_locked: Reclaim all device PFNs with the file pinned, the mapping
@@ -36,6 +41,7 @@ struct guest_memfd_device {
 	u64 size;
 	u64 flags;
 	struct guest_memfd_device_binding binding;
+	struct iommufd_ctx *dma_owner;
 	struct file *file;
 	int (*revoke_locked)(struct file *file);
 };
@@ -177,6 +183,12 @@ struct guest_memfd_provider_operations {
 	void (*put_pfn_range)(void *provider, pgoff_t index, size_t nr_pages);
 	bool device_memory;
 };
+
+bool kvm_gmemfd_is_device(struct file *file);
+struct kvm_gmem_dma *kvm_gmemfd_map_mmio(struct file *file, struct iommufd_ctx *ictx,
+					unsigned long start, size_t length, struct phys_vec *phys,
+					void (*revoke)(void *), void *data);
+void kvm_gmemfd_unmap_mmio(struct kvm_gmem_dma *dma);
 
 #ifdef CONFIG_KVM_GUEST_MEMFD
 int kvm_gmem_revoke(struct inode *inode, pgoff_t start, size_t nr_pages,
