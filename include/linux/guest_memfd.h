@@ -27,11 +27,17 @@ struct guest_memfd_device_binding {
  * @flags: GUEST_MEMFD_FLAG_* creation flags
  * @binding: Mapping owner and device ID set by attach(), with the underlying
  *           resources pinned until release()
+ * @file: Weak reference, published and cleared under the provider lock.
+ *        Take a reference with get_file_active() before dropping that lock.
+ * @revoke_locked: Reclaim all device PFNs with the file pinned, the mapping
+ *                 invalidate lock held for write and the provider locked.
  */
 struct guest_memfd_device {
 	u64 size;
 	u64 flags;
 	struct guest_memfd_device_binding binding;
+	struct file *file;
+	int (*revoke_locked)(struct file *file);
 };
 
 /**

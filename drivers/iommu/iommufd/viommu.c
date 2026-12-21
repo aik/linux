@@ -3,6 +3,7 @@
  */
 #include <linux/bits.h>
 #include <linux/file.h>
+#include <linux/guest_memfd.h>
 #include <linux/cleanup.h>
 #include <linux/string.h>
 #include <linux/tsm.h>
@@ -717,7 +718,7 @@ struct iommufd_vdevice *
 iommufd_device_attach_mmio_provider(struct iommufd_device *idev,
 		struct kvm *kvm, void *data,
 		bool (*has_private_mmio)(void *),
-		unsigned long *owner)
+		struct guest_memfd_device *gmem)
 {
 	struct iommufd_vdevice *vdev;
 	int ret;
@@ -741,7 +742,7 @@ iommufd_device_attach_mmio_provider(struct iommufd_device *idev,
 	if (vdev->mmio_provider_data)
 		return ERR_PTR(-EBUSY);
 
-	ret = vdev->viommu->ops->vdevice_get_mmio_owner(vdev, kvm, owner);
+	ret = vdev->viommu->ops->vdevice_get_mmio_owner(vdev, kvm, &gmem->binding.owner);
 	if (ret)
 		return ERR_PTR(ret);
 
@@ -752,6 +753,7 @@ iommufd_device_attach_mmio_provider(struct iommufd_device *idev,
 
 	iommufd_ctx_get(idev->ictx);
 	vdev->mmio_provider_data = data;
+	vdev->mmio_gmem = gmem;
 	vdev->has_private_mmio = has_private_mmio;
 	return vdev;
 }
@@ -764,12 +766,59 @@ void iommufd_vdevice_detach_mmio_provider(struct iommufd_vdevice *vdev)
 	scoped_guard(mutex, &vdev->mmio_lock) {
 		WARN_ON(iommufd_vdevice_has_private_mmio(vdev));
 		vdev->mmio_provider_data = NULL;
+		vdev->mmio_gmem = NULL;
 		vdev->has_private_mmio = NULL;
 	}
 	refcount_dec(&vdev->obj.users);
 	iommufd_ctx_put(ictx);
 }
 EXPORT_SYMBOL_NS_GPL(iommufd_vdevice_detach_mmio_provider, "IOMMUFD");
+
+void iommufd_vdevice_reclaim_mmio_end(struct iommufd_vdevice *vdev, struct file *file)
+{
+	mutex_unlock(&vdev->mmio_lock);
+	if (file) {
+		filemap_invalidate_unlock(file->f_mapping);
+		fput(file);
+	}
+}
+EXPORT_SYMBOL_NS_GPL(iommufd_vdevice_reclaim_mmio_end, "IOMMUFD");
+
+/**
+ * iommufd_vdevice_reclaim_mmio_begin() - revoke MMIO before a TDI transition
+ * @vdev: vDEVICE owning the MMIO
+ *
+ * Return: A pinned guest_memfd, NULL if no provider is attached, or ERR_PTR.
+ * On success, including NULL, pair with iommufd_vdevice_reclaim_mmio_end()
+ * after the transition to allow new mappings and provider attachments.
+ */
+struct file *iommufd_vdevice_reclaim_mmio_begin(struct iommufd_vdevice *vdev)
+{
+	struct guest_memfd_device *gmem;
+	struct file *file;
+	int ret;
+
+	mutex_lock(&vdev->mmio_lock);
+	gmem = vdev->mmio_gmem;
+	if (!gmem)
+		return NULL;
+
+	/* Pin the provider before dropping mmio_lock to take the locks in order. */
+	file = get_file_active(&gmem->file);
+	mutex_unlock(&vdev->mmio_lock);
+	if (!file)
+		return ERR_PTR(-EAGAIN);
+
+	filemap_invalidate_lock(file->f_mapping);
+	mutex_lock(&vdev->mmio_lock);
+	ret = gmem->revoke_locked(file);
+	if (ret) {
+		iommufd_vdevice_reclaim_mmio_end(vdev, file);
+		return ERR_PTR(ret);
+	}
+	return file;
+}
+EXPORT_SYMBOL_NS_GPL(iommufd_vdevice_reclaim_mmio_begin, "IOMMUFD");
 
 void iommufd_vdevice_mmio_lock(struct iommufd_vdevice *vdev)
 {

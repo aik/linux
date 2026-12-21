@@ -10780,6 +10780,11 @@ void kvm_arch_gmem_reclaim(kvm_pfn_t pfn, kvm_pfn_t nr_pages)
 {
 	kvm_x86_call(gmem_make_shared)(pfn, nr_pages);
 }
+
+int kvm_arch_gmem_reclaim_mmio(kvm_pfn_t pfn, kvm_pfn_t nr_pages)
+{
+	return kvm_x86_call(gmem_reclaim_mmio)(pfn, nr_pages);
+}
 #endif
 
 #ifdef CONFIG_HAVE_KVM_ARCH_GMEM_INVALIDATE

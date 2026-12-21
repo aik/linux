@@ -4480,9 +4480,11 @@ static int rmp_mmio_update(struct kvm_vcpu *vcpu, gfn_t gfn, size_t len, bool pr
 
 	for (phys_addr_t off = 0; off < len; off += PAGE_SIZE) {
 		gfn_t g = gfn + (off >> PAGE_SHIFT);
+		struct file *file;
 		kvm_pfn_t pfn;
 
-		if (kvm_gmem_get_mmio_pfn(vcpu->kvm, slot, g, &pfn)) {
+		file = kvm_gmem_get_mmio_pfn(slot, g, &pfn);
+		if (IS_ERR(file)) {
 			pr_debug("%s: gfn %llx has no MMIO PFN (MSI-X?), skipping\n",
 				 __func__, g);
 			continue;
@@ -4492,6 +4494,7 @@ static int rmp_mmio_update(struct kvm_vcpu *vcpu, gfn_t gfn, size_t len, bool pr
 			ret = rmp_make_private_mmio(pfn, gfn_to_gpa(g), sev->asid);
 		else
 			ret = rmp_make_shared_mmio(pfn);
+		kvm_gmem_put_mmio_pfn(file);
 
 		if (ret)
 			break;
@@ -4511,10 +4514,12 @@ static int rmp_mmio_reclaim(struct kvm_vcpu *vcpu, gfn_t gfn, size_t len)
 
 	for (phys_addr_t off = 0; off < len; off += PAGE_SIZE) {
 		gfn_t g = gfn + (off >> PAGE_SHIFT);
+		struct file *file;
 		kvm_pfn_t pfn;
 		int rc;
 
-		if (kvm_gmem_get_mmio_pfn(vcpu->kvm, slot, g, &pfn)) {
+		file = kvm_gmem_get_mmio_pfn(slot, g, &pfn);
+		if (IS_ERR(file)) {
 			pr_debug("%s: gfn %llx has no MMIO PFN (MSI-X?), skipping\n",
 				 __func__, g);
 			continue;
@@ -4522,6 +4527,7 @@ static int rmp_mmio_reclaim(struct kvm_vcpu *vcpu, gfn_t gfn, size_t len)
 
 		data.paddr = __sme_set(pfn << PAGE_SHIFT);
 		rc = sev_do_cmd(SEV_CMD_SNP_PAGE_RECLAIM, &data, &fw_err);
+		kvm_gmem_put_mmio_pfn(file);
 		if (rc) {
 			pr_err("Failed reclaim %llx, rc=%d fw=0x%x\n",
 			       pfn << PAGE_SHIFT, rc, fw_err);
@@ -4586,14 +4592,11 @@ static int snp_sev_tio_guest_request(struct kvm_vcpu *vcpu, gpa_t req_gpa, gpa_t
 {
 	struct vcpu_svm *svm = to_svm(vcpu);
 	struct kvm *kvm = vcpu->kvm;
-	struct kvm_sev_info *sev;
 	u8 msg_type;
 	int ret;
 
 	if (!sev_snp_guest(kvm))
 		return SEV_RET_INVALID_GUEST;
-
-	sev = &to_kvm_svm(kvm)->sev_info;
 
 	ret = kvm_read_guest(kvm, req_gpa + offsetof(struct snp_guest_msg_hdr, msg_type),
 			     &msg_type, 1);
@@ -5544,6 +5547,40 @@ int sev_gmem_make_private(struct kvm *kvm, gfn_t gfn, kvm_pfn_t pfn, kvm_pfn_t n
 		 __func__, gfn, pfn, pfn_aligned, nr_pages, level);
 
 	return 0;
+}
+
+/* A guest may exit without invalidating its MMIO before TDI_UNBIND. */
+int sev_gmem_reclaim_mmio(kvm_pfn_t pfn, kvm_pfn_t nr_pages)
+{
+	kvm_pfn_t changed = 0, skipped = 0, failed = 0;
+	int ret = 0;
+
+	if (!cc_platform_has(CC_ATTR_HOST_SEV_SNP))
+		return -ENODEV;
+
+	for (kvm_pfn_t i = 0; i < nr_pages; i++) {
+		int rc, level;
+		bool assigned;
+
+		rc = snp_lookup_rmpentry(pfn + i, &assigned, &level);
+		if (!rc && assigned)
+			rc = rmp_make_shared_mmio(pfn + i);
+
+		if (rc) {
+			if (!ret)
+				ret = rc < 0 ? rc : -EIO;
+			failed++;
+		} else if (assigned) {
+			changed++;
+		} else {
+			skipped++;
+		}
+		cond_resched();
+	}
+
+	pr_info("%s: pfn=%#llx pages=%llu changed=%llu skipped=%llu failed=%llu ret=%d\n",
+		__func__, pfn, nr_pages, changed, skipped, failed, ret);
+	return ret;
 }
 
 void sev_gmem_make_shared(kvm_pfn_t pfn, kvm_pfn_t nr_pages)

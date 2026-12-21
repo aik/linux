@@ -5616,6 +5616,7 @@ struct kvm_x86_ops svm_x86_ops __initdata = {
 
 	.gmem_make_private = sev_gmem_make_private,
 	.gmem_make_shared = sev_gmem_make_shared,
+	.gmem_reclaim_mmio = sev_gmem_reclaim_mmio,
 	.gmem_invalidate_range = sev_gmem_invalidate_range,
 	.gmem_max_mapping_level = sev_gmem_max_mapping_level,
 	.gmem_device_supported = sev_gmem_device_supported,

@@ -672,6 +672,7 @@ static void dsm_tdi_destroy(struct pci_dev *pdev, struct tio_tdi_data *tdi_data)
 
 	/* TDI_UNBIND is only for TDIs which were bound */
 	if (tdi_data->gctx_paddr) {
+		pci_info(pdev, "TDI_UNBIND ASID=%u\n", tdi_data->asid);
 		ret = sev_tio_tdi_unbind(dev_data, tdi_data, false);
 		ret = sev_tio_spdm_cmd(dsm, ret);
 		if (ret) {
@@ -925,8 +926,24 @@ static int tio_vdevice_set_tdisp_state(struct iommufd_vdevice *vdev,
 	}
 
 	if (state == IOMMU_VDEVICE_TDISP_STATE_UNLOCKED) {
-		if (tdi_data->owner == vdev)
-			dsm_tdi_destroy(to_pci_dev(dev), tdi_data);
+		struct file *file;
+
+		if (tdi_data->owner != vdev)
+			goto out;
+
+		/*
+		 * Unlike vDEVICE destruction, an explicit unlock can precede
+		 * guest_memfd close. Revoke validated MMIO and keep RMP updates
+		 * excluded until the PSP has finished TDI_UNBIND.
+		 */
+		file = iommufd_vdevice_reclaim_mmio_begin(vdev);
+		if (IS_ERR(file)) {
+			ret = PTR_ERR(file);
+			dev_err(dev, "MMIO reclaim before TDI_UNBIND failed: %d\n", ret);
+			goto out;
+		}
+		dsm_tdi_destroy(to_pci_dev(dev), tdi_data);
+		iommufd_vdevice_reclaim_mmio_end(vdev, file);
 		goto out;
 	}
 

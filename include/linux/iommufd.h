@@ -19,6 +19,7 @@
 
 struct device;
 struct file;
+struct guest_memfd_device;
 struct iommu_group;
 struct iommu_user_data;
 struct iommu_user_data_array;
@@ -81,8 +82,10 @@ struct iommufd_vdevice *
 iommufd_device_attach_mmio_provider(struct iommufd_device *idev,
 		struct kvm *kvm, void *data,
 		bool (*has_private_mmio)(void *),
-		unsigned long *owner);
+		struct guest_memfd_device *gmem);
 void iommufd_vdevice_detach_mmio_provider(struct iommufd_vdevice *vdev);
+struct file *iommufd_vdevice_reclaim_mmio_begin(struct iommufd_vdevice *vdev);
+void iommufd_vdevice_reclaim_mmio_end(struct iommufd_vdevice *vdev, struct file *file);
 void iommufd_vdevice_mmio_lock(struct iommufd_vdevice *vdev);
 void iommufd_vdevice_mmio_unlock(struct iommufd_vdevice *vdev);
 DEFINE_GUARD(iommufd_vdevice_mmio, struct iommufd_vdevice *,
@@ -160,6 +163,7 @@ struct iommufd_vdevice {
 	/* Serialize attachment and conversion of device memory. */
 	struct mutex mmio_lock;
 	void *mmio_provider_data;
+	struct guest_memfd_device *mmio_gmem;
 	bool (*has_private_mmio)(void *data);
 
 	/* Optional operations, set by vdevice_init() before publication. */

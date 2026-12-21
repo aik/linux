@@ -638,8 +638,9 @@ static void kvm_gmem_invalidate_end(struct inode *inode, pgoff_t start,
 }
 
 #ifdef CONFIG_HAVE_KVM_ARCH_GMEM_RECLAIM
-static void kvm_gmem_pfn_reclaim(struct gmem_inode *gi, pgoff_t start, pgoff_t end)
+static int kvm_gmem_pfn_reclaim(struct gmem_inode *gi, pgoff_t start, pgoff_t end)
 {
+	int err = 0;
 	pgoff_t index;
 
 	for (index = start; index < end; ) {
@@ -652,12 +653,20 @@ static void kvm_gmem_pfn_reclaim(struct gmem_inode *gi, pgoff_t start, pgoff_t e
 		ret = gmem_provider_lookup_pfn_range(gi, index, &pfn, &nr_pages,
 						     &pfn_attrs);
 		step = min_t(size_t, max_t(size_t, nr_pages, 1), end - index);
-		if (!ret && !(pfn_attrs & GUEST_MEMFD_PFN_MMIO))
+		if (!ret && (pfn_attrs & GUEST_MEMFD_PFN_MMIO))
+			ret = kvm_arch_gmem_reclaim_mmio(pfn, step);
+		else if (!ret)
 			kvm_arch_gmem_reclaim(pfn, step);
+		else if (ret == -ENOENT || !gmem_provider_is_device(gi))
+			ret = 0;
+
+		if (ret && !err)
+			err = ret;
 
 		index += step;
 		cond_resched();
 	}
+	return err;
 }
 #endif
 
@@ -677,18 +686,18 @@ static int gmem_folio_release_range(struct inode *inode, void *provider,
 	return 0;
 }
 
-static void gmem_provider_reclaim(struct gmem_inode *gi, pgoff_t start,
-				  pgoff_t end, const unsigned long *pfn,
-				  u64 pfn_attrs)
+static int gmem_provider_reclaim(struct gmem_inode *gi, pgoff_t start,
+				 pgoff_t end, const unsigned long *pfn,
+				 u64 pfn_attrs)
 {
 #ifdef CONFIG_HAVE_KVM_ARCH_GMEM_RECLAIM
+	if (!pfn)
+		return kvm_gmem_pfn_reclaim(gi, start, end);
 	if (pfn_attrs & GUEST_MEMFD_PFN_MMIO)
-		return;
-	if (pfn)
-		kvm_arch_gmem_reclaim(*pfn, end - start);
-	else
-		kvm_gmem_pfn_reclaim(gi, start, end);
+		return kvm_arch_gmem_reclaim_mmio(*pfn, end - start);
+	kvm_arch_gmem_reclaim(*pfn, end - start);
 #endif
+	return 0;
 }
 
 static int gmem_pfn_release_range(struct inode *inode, void *provider,
@@ -696,9 +705,12 @@ static int gmem_pfn_release_range(struct inode *inode, void *provider,
 		u64 pfn_attrs, bool release_backing)
 {
 	struct gmem_inode *gi = GMEM_I(inode);
+	int ret;
 
 	unmap_mapping_pages(inode->i_mapping, start, end - start, true);
-	gmem_provider_reclaim(gi, start, end, pfn, pfn_attrs);
+	ret = gmem_provider_reclaim(gi, start, end, pfn, pfn_attrs);
+	if (ret)
+		return ret;
 
 	if (release_backing)
 		gmem_provider_put_pfn_range(gi, start, end - start);
@@ -706,11 +718,33 @@ static int gmem_pfn_release_range(struct inode *inode, void *provider,
 	return 0;
 }
 
+/* Called with the invalidate lock and the provider lock held, in that order. */
+static int kvm_gmem_revoke_locked(struct inode *inode, pgoff_t start, pgoff_t end,
+				  const unsigned long *pfn, u64 pfn_attrs, bool release_backing)
+{
+	struct gmem_inode *gi = GMEM_I(inode);
+	int ret;
+
+	lockdep_assert_held_write(&inode->i_mapping->invalidate_lock);
+	kvm_gmem_invalidate_start(inode, start, end, kvm_gmem_get_all_gfns_filter(inode));
+	ret = gi->provider_ops->release_range(inode, gi->provider, start, end,
+					      pfn, pfn_attrs, release_backing);
+	kvm_gmem_invalidate_end(inode, start, end);
+	return ret;
+}
+
+static int kvm_gmem_revoke_device_locked(struct file *file)
+{
+	struct inode *inode = file_inode(file);
+
+	return kvm_gmem_revoke_locked(inode, 0, i_size_read(inode) >> PAGE_SHIFT,
+				      NULL, 0, false);
+}
+
 static int __kvm_gmem_revoke(struct inode *inode, pgoff_t start,
 			      size_t nr_pages, const unsigned long *pfn,
 			      u64 pfn_attrs, bool release_backing)
 {
-	enum kvm_gfn_range_filter filter = kvm_gmem_get_all_gfns_filter(inode);
 	pgoff_t max_pages = i_size_read(inode) >> PAGE_SHIFT;
 	struct gmem_inode *gi = GMEM_I(inode);
 	const struct guest_memfd_provider_operations *ops = gi->provider_ops;
@@ -734,15 +768,8 @@ static int __kvm_gmem_revoke(struct inode *inode, pgoff_t start,
 	 * are balanced.
 	 */
 	filemap_invalidate_lock(inode->i_mapping);
-
 	gmem_provider_lock_updates(gi);
-
-	kvm_gmem_invalidate_start(inode, start, end, filter);
-
-	r = ops->release_range(inode, gi->provider, start, end, pfn, pfn_attrs,
-			       release_backing);
-
-	kvm_gmem_invalidate_end(inode, start, end);
+	r = kvm_gmem_revoke_locked(inode, start, end, pfn, pfn_attrs, release_backing);
 	gmem_provider_unlock_updates(gi);
 	filemap_invalidate_unlock(inode->i_mapping);
 
@@ -994,6 +1021,8 @@ static int kvm_gmem_release(struct inode *inode, struct file *file)
 	 */
 	__kvm_gmem_invalidate_start(f, 0, -1ul, filter);
 	__kvm_gmem_invalidate_end(f, 0, -1ul);
+	if (gi->device.file == file)
+		WRITE_ONCE(gi->device.file, NULL);
 	gmem_provider_release_views(inode);
 	gmem_provider_unlock_updates(gi);
 
@@ -1723,6 +1752,18 @@ static int __kvm_gmem_create(struct kvm *kvm, loff_t size, u64 flags, int resour
 		return err;
 	}
 
+	/* Publish only after attach has installed all provider callbacks. */
+	if (gmem_provider_is_device(GMEM_I(inode))) {
+		struct gmem_inode *gi = GMEM_I(inode);
+
+		filemap_invalidate_lock(inode->i_mapping);
+		gmem_provider_lock_updates(gi);
+		gi->device.revoke_locked = kvm_gmem_revoke_device_locked;
+		WRITE_ONCE(gi->device.file, file);
+		gmem_provider_unlock_updates(gi);
+		filemap_invalidate_unlock(inode->i_mapping);
+	}
+
 	fd_install(fd, file);
 	return fd;
 
@@ -2007,7 +2048,6 @@ EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_gmem_get_pfn);
 
 /**
  * kvm_gmem_get_mmio_pfn - Look up the PFN of a guest_memfd MMIO page
- * @kvm: KVM instance
  * @slot: memslot bound to a guest_memfd with device memory
  * @gfn: guest frame to look up
  * @pfn: Receives the MMIO PFN
@@ -2015,24 +2055,22 @@ EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_gmem_get_pfn);
  * Unlike kvm_gmem_get_pfn() this does not convert the page to private, it is
  * meant for architecture code which sets up secure MMIO (RMP entries) itself.
  *
- * Return: 0 on success, -ENODEV if @gfn is not backed by guest_memfd MMIO,
- * another negative error if the PFN is not available (e.g. a hole in the BAR).
+ * Return: The pinned file with the invalidate lock held for read, or ERR_PTR.
+ * Call kvm_gmem_put_mmio_pfn() after updating the RMP so that a concurrent
+ * revoke cannot reclaim the page between PFN lookup and RMPUPDATE.
  */
-int kvm_gmem_get_mmio_pfn(struct kvm *kvm, struct kvm_memory_slot *slot,
-			  gfn_t gfn, kvm_pfn_t *pfn)
+struct file *kvm_gmem_get_mmio_pfn(struct kvm_memory_slot *slot, gfn_t gfn,
+				    kvm_pfn_t *pfn)
 {
 	pgoff_t index = kvm_gmem_get_index(slot, gfn);
 	struct guest_memfd_handle handle;
-	struct inode *inode;
+	struct file *file = kvm_gmem_get_file(slot);
 	int ret;
 
-	CLASS(gmem_get_file, file)(slot);
 	if (!file)
-		return -ENODEV;
+		return ERR_PTR(-ENODEV);
 
-	inode = file_inode(file);
-	filemap_invalidate_lock_shared(inode->i_mapping);
-
+	filemap_invalidate_lock_shared(file->f_mapping);
 	ret = kvm_gmem_resolve_pfn(file, slot, index, &handle);
 	if (ret)
 		goto out;
@@ -2045,10 +2083,20 @@ int kvm_gmem_get_mmio_pfn(struct kvm *kvm, struct kvm_memory_slot *slot,
 	gmem_unlock_handle(&handle);
 	gmem_put_handle(&handle);
 out:
-	filemap_invalidate_unlock_shared(inode->i_mapping);
-	return ret;
+	if (ret) {
+		kvm_gmem_put_mmio_pfn(file);
+		return ERR_PTR(ret);
+	}
+	return file;
 }
 EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_gmem_get_mmio_pfn);
+
+void kvm_gmem_put_mmio_pfn(struct file *file)
+{
+	filemap_invalidate_unlock_shared(file->f_mapping);
+	fput(file);
+}
+EXPORT_SYMBOL_FOR_KVM_INTERNAL(kvm_gmem_put_mmio_pfn);
 
 #ifdef CONFIG_HAVE_KVM_ARCH_GMEM_POPULATE
 
@@ -2191,14 +2239,17 @@ static void kvm_gmem_destroy_inode(struct inode *inode)
 	/* Provider setup may have failed before this inode was published. */
 	if (gi->provider_ops) {
 		pgoff_t nr_pages = i_size_read(inode) >> PAGE_SHIFT;
+		int ret = 0;
 
 		filemap_invalidate_lock(inode->i_mapping);
 		gmem_provider_lock_updates(gi);
 		if (nr_pages)
-			gi->provider_ops->release_range(inode, gi->provider, 0,
-							nr_pages, NULL, 0, true);
+			ret = gi->provider_ops->release_range(inode, gi->provider, 0,
+							       nr_pages, NULL, 0, true);
 		gmem_provider_unlock_updates(gi);
 		filemap_invalidate_unlock(inode->i_mapping);
+		if (ret && gmem_provider_is_device(gi))
+			pr_err("KVM: guest_memfd final MMIO reclaim failed: %d\n", ret);
 	}
 
 	gmem_provider_release(gi);

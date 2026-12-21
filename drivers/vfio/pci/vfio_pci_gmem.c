@@ -173,8 +173,7 @@ static void *vfio_gmem_attach(struct inode *inode, struct file *file,
 
 	ivdev = iommufd_device_attach_mmio_provider(vdev->vdev.iommufd_device,
 						    kvm, ctx,
-						    vfio_gmem_has_private_mmio,
-						    &gdev->binding.owner);
+						    vfio_gmem_has_private_mmio, gdev);
 	if (IS_ERR(ivdev)) {
 		ret = PTR_ERR(ivdev);
 		goto fail_pm;
@@ -288,7 +287,10 @@ static int vfio_gmem_lookup_pfn_range(struct inode *inode, void *data,
 				      unsigned long *pfn, size_t *nr_pages,
 				      u64 *pfn_attrs)
 {
-	return vfio_gmem_resolve_pfn_range(data, index, pfn, nr_pages, pfn_attrs);
+	int ret = vfio_gmem_resolve_pfn_range(data, index, pfn, nr_pages, pfn_attrs);
+
+	/* A full-file revoke walks the gaps between BARs as well. */
+	return ret == -EINVAL ? -ENOENT : ret;
 }
 
 static void vfio_gmem_update_private_ranges(void *data, bool has_private_ranges)

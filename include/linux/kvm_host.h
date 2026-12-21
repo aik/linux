@@ -2654,8 +2654,9 @@ static inline u64 kvm_gmem_get_supported_flags(struct kvm *kvm)
 
 int kvm_gmem_get_pfn(struct kvm *kvm, struct kvm_memory_slot *slot,
 		     gfn_t gfn, kvm_pfn_t *pfn, int *max_order);
-int kvm_gmem_get_mmio_pfn(struct kvm *kvm, struct kvm_memory_slot *slot,
-			  gfn_t gfn, kvm_pfn_t *pfn);
+struct file *kvm_gmem_get_mmio_pfn(struct kvm_memory_slot *slot, gfn_t gfn,
+				    kvm_pfn_t *pfn);
+void kvm_gmem_put_mmio_pfn(struct file *file);
 #else
 static inline int kvm_gmem_get_pfn(struct kvm *kvm,
 				   struct kvm_memory_slot *slot, gfn_t gfn,
@@ -2665,12 +2666,12 @@ static inline int kvm_gmem_get_pfn(struct kvm *kvm,
 	return -EIO;
 }
 
-static inline int kvm_gmem_get_mmio_pfn(struct kvm *kvm,
-					struct kvm_memory_slot *slot,
-					gfn_t gfn, kvm_pfn_t *pfn)
+static inline struct file *kvm_gmem_get_mmio_pfn(struct kvm_memory_slot *slot,
+						  gfn_t gfn, kvm_pfn_t *pfn)
 {
-	return -ENODEV;
+	return ERR_PTR(-ENODEV);
 }
+static inline void kvm_gmem_put_mmio_pfn(struct file *file) {}
 #endif /* CONFIG_KVM_GUEST_MEMFD */
 
 int kvm_arch_gmem_make_private(struct kvm *kvm, gfn_t gfn, kvm_pfn_t pfn,
@@ -2712,6 +2713,8 @@ long kvm_gmem_populate(struct kvm *kvm, gfn_t start_gfn, void __user *src,
 
 #ifdef CONFIG_HAVE_KVM_ARCH_GMEM_RECLAIM
 void kvm_arch_gmem_reclaim(kvm_pfn_t pfn, kvm_pfn_t nr_pages);
+/* The MMIO counterpart: the device memory handed out by a provider, not RAM */
+int kvm_arch_gmem_reclaim_mmio(kvm_pfn_t pfn, kvm_pfn_t nr_pages);
 #endif
 
 #ifdef CONFIG_HAVE_KVM_ARCH_GMEM_INVALIDATE
