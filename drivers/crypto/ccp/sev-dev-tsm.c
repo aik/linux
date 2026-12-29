@@ -341,6 +341,9 @@ static const struct pci_tsm_ops sev_tsm_ops = {
 	.disconnect = dsm_disconnect,
 };
 
+/* Serializes sev_tio_host_init() and sev_tio_host_uninit() */
+static DEFINE_MUTEX(sev_tio_host_mutex);
+
 static int match_sev_tio_tsm(struct device *dev, const void *data)
 {
 	struct tsm_dev *tsmdev = container_of(dev, struct tsm_dev, dev);
@@ -356,33 +359,46 @@ static struct tsm_dev *sev_tio_find_tsm(struct device *psp)
 	return dev ? container_of(dev, struct tsm_dev, dev) : NULL;
 }
 
-void sev_tsm_init_locked(struct sev_device *sev)
+/*
+ * Called by KVM after SEV-SNP is initialized. Creates the TSM device, does nothing
+ * if it exists already. Returns -ENODEV if there is no SEV-TIO.
+ */
+void sev_tio_host_init(void)
 {
 	struct tio_host *host __free(kfree) = kzalloc_obj(*host);
 	struct sev_tio_status *t;
 	struct tsm_dev *tsmdev;
+	struct device *dev;
 	int ret;
 
 	if (!host)
 		return;
 
 	t = &host->status;
-	tsmdev = sev_tio_find_tsm(sev->dev);
+	guard(mutex)(&sev_tio_host_mutex);
+
+	dev = sev_get_device();
+	if (!dev)
+		return;
+
+	tsmdev = sev_tio_find_tsm(dev);
 	if (WARN_ON(tsmdev)) {
 		put_device(&tsmdev->dev);
 		return;
 	}
 
 	t = &host->status;
-	ret = sev_tio_init_locked(t);
+	ret = sev_tio_init(t);
 	if (ret) {
 		pr_warn("SEV-TIO STATUS failed with %d\n", ret);
 		goto error_exit;
 	}
 
-	tsmdev = tsm_register(sev->dev, &sev_tsm_ops);
-	if (IS_ERR(tsmdev))
+	tsmdev = tsm_register(dev, &sev_tsm_ops);
+	if (IS_ERR(tsmdev)) {
+		ret = PTR_ERR(tsmdev);
 		goto error_exit;
+	}
 
 	dev_set_drvdata(&tsmdev->dev, no_free_ptr(host));
 
@@ -402,13 +418,21 @@ error_exit:
 	pr_err("Failed to enable SEV-TIO: ret=%d en=%d initdone=%d SEV=%d\n",
 	       ret, t->tio_en, t->tio_init_done, boot_cpu_has(X86_FEATURE_SEV));
 }
+EXPORT_SYMBOL_GPL(sev_tio_host_init);
 
-void sev_tsm_uninit(struct sev_device *sev)
+/* Called by KVM before the PSP is shut down */
+void sev_tio_host_uninit(void)
 {
+	struct device *dev = sev_get_device();
 	struct tsm_dev *tsmdev;
 	struct tio_host *host;
 
-	tsmdev = sev_tio_find_tsm(sev->dev);
+	guard(mutex)(&sev_tio_host_mutex);
+
+	if (!dev)
+		return;
+
+	tsmdev = sev_tio_find_tsm(dev);
 	if (!tsmdev)
 		return;
 
@@ -418,3 +442,4 @@ void sev_tsm_uninit(struct sev_device *sev)
 	put_device(&tsmdev->dev);
 	kfree(host);
 }
+EXPORT_SYMBOL_GPL(sev_tio_host_uninit);

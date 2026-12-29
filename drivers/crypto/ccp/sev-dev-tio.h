@@ -117,7 +117,7 @@ struct tio_host {
 
 #define tsm_dev_to_tio_host(tsmdev)	((struct tio_host *)dev_get_drvdata(&(tsmdev)->dev))
 
-int sev_tio_init_locked(struct sev_tio_status *t);
+int sev_tio_init(struct sev_tio_status *t);
 int sev_tio_continue(struct tio_dsm_data *dev_data);
 
 int sev_tio_dev_create(struct tio_dsm_data *dev_data, u16 device_id, u16 root_port_id,

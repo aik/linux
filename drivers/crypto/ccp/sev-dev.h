@@ -69,18 +69,12 @@ struct sev_device {
 int sev_dev_init(struct psp_device *psp);
 void sev_dev_destroy(struct psp_device *psp);
 
-int __sev_do_cmd_locked(int cmd, void *data, int *psp_ret);
-
 void sev_pci_init(void);
 void sev_pci_exit(void);
 
 struct page *snp_alloc_hv_fixed_pages(unsigned int num_2mb_pages);
 void snp_free_hv_fixed_pages(struct page *page);
 
-void sev_tsm_init_locked(struct sev_device *sev);
-void sev_tsm_uninit(struct sev_device *sev);
-
-struct page *__snp_alloc_firmware_pages(gfp_t gfp_mask, int order, bool locked);
-void __snp_free_firmware_pages(struct page *page, int order, bool locked);
+struct device *sev_get_device(void);
 
 #endif /* __SEV_DEV_H */

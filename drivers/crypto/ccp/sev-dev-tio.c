@@ -701,7 +701,7 @@ free_spdm_exit:
 	return ret;
 }
 
-int sev_tio_init_locked(struct sev_tio_status *t)
+int sev_tio_init(struct sev_tio_status *t)
 {
 	struct sev_tio_status *tio_status;
 	struct sev_data_tio_status data_status = {
@@ -709,14 +709,12 @@ int sev_tio_init_locked(struct sev_tio_status *t)
 	};
 	int ret, psp_ret;
 
-	struct page *page = __snp_alloc_firmware_pages(GFP_KERNEL_ACCOUNT | __GFP_ZERO,
-						       0, true);
-	tio_status = page ? page_address(page) : NULL;
+	tio_status = snp_alloc_firmware_page(GFP_KERNEL_ACCOUNT | __GFP_ZERO);
 	if (!tio_status)
 		return -ENOMEM;
 
 	data_status.status_paddr = __psp_pa(tio_status);
-	ret = __sev_do_cmd_locked(SEV_CMD_TIO_STATUS, &data_status, &psp_ret);
+	ret = sev_do_cmd(SEV_CMD_TIO_STATUS, &data_status, &psp_ret);
 	if (ret)
 		goto free_exit;
 
@@ -738,18 +736,18 @@ int sev_tio_init_locked(struct sev_tio_status *t)
 
 	struct sev_data_tio_init ti = { .length = sizeof(ti) };
 
-	ret = __sev_do_cmd_locked(SEV_CMD_TIO_INIT, &ti, &psp_ret);
+	ret = sev_do_cmd(SEV_CMD_TIO_INIT, &ti, &psp_ret);
 	if (ret)
 		goto free_exit;
 
-	ret = __sev_do_cmd_locked(SEV_CMD_TIO_STATUS, &data_status, &psp_ret);
+	ret = sev_do_cmd(SEV_CMD_TIO_STATUS, &data_status, &psp_ret);
 	if (ret)
 		goto free_exit;
 
 	memcpy(t, tio_status, sizeof(*t));
 
 free_exit:
-	__snp_free_firmware_pages(page, 0, true);
+	snp_free_firmware_page(tio_status);
 	return ret;
 }
 
