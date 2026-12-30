@@ -145,6 +145,8 @@ source "drivers/vfio/Kconfig"
 
 source "drivers/attestation/Kconfig"
 
+source "drivers/tsm/Kconfig"
+
 source "drivers/virt/Kconfig"
 
 source "drivers/virtio/Kconfig"

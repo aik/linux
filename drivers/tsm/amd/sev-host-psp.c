@@ -11,8 +11,7 @@
 #include <asm/sev-common.h>
 #include <asm/sev.h>
 #include <asm/page.h>
-#include "sev-dev.h"
-#include "sev-dev-tio.h"
+#include "sev-host.h"
 
 #define to_tio_status(dev_data)	\
 		(&tsm_dev_to_tio_host(container_of((dev_data), \
@@ -98,7 +97,7 @@ struct spdm_dobj_hdr_resp {
 	u8 reserved2[5];
 } __packed;
 
-/* Defined in sev-dev-tio.h so sev-dev-tsm.c can read types of blobs */
+/* Defined in sev-host.h so sev-host.c can read types of blobs */
 struct spdm_dobj_hdr_cert;
 struct spdm_dobj_hdr_meas;
 struct spdm_dobj_hdr_report;

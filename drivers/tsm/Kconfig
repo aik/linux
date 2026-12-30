@@ -1,0 +1,6 @@
+# SPDX-License-Identifier: GPL-2.0-only
+menu "Trusted Security Module (TSM) drivers"
+
+source "drivers/tsm/amd/Kconfig"
+
+endmenu

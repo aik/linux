@@ -1,0 +1,12 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config AMD_SEV_TIO_HOST
+	tristate "AMD SEV-TIO host TSM driver"
+	depends on CRYPTO_DEV_CCP_DD && CRYPTO_DEV_SP_PSP
+	depends on PCI_TSM
+	default CRYPTO_DEV_CCP_DD
+	help
+	  Host side PCI TSM backend for AMD SEV-TIO. It sets up IDE streams
+	  and connects, locks and unlocks TDISP capable devices using the
+	  SEV-TIO commands of the PSP, via the ccp driver.
+
+	  If you choose 'M' here, this module will be called sev-tio-host.
